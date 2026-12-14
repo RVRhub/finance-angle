@@ -4,5 +4,6 @@ enum class TransactionSourceType {
     MANUAL,
     VOICE,
     PHOTO,
-    CHATGPT
+    CHATGPT,
+    FINANZGURU
 }
