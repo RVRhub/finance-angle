@@ -23,6 +23,7 @@ dependencies {
     implementation("org.jetbrains.kotlin:kotlin-reflect")
     implementation("org.flywaydb:flyway-core")
     implementation("org.flywaydb:flyway-database-postgresql")
+    implementation("com.github.doyaaaaaken:kotlin-csv-jvm:1.9.2")
 
     runtimeOnly("org.postgresql:postgresql")
 
