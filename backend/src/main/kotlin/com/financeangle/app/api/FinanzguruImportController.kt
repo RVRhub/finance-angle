@@ -4,6 +4,8 @@ import com.financeangle.app.service.imports.FinanzguruImportResult
 import com.financeangle.app.service.imports.FinanzguruImportService
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
+import org.springframework.http.ProblemDetail
+import org.springframework.web.bind.annotation.ExceptionHandler
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RequestPart
@@ -15,6 +17,10 @@ import java.nio.charset.CharacterCodingException
 
 @RestController
 internal class FinanzguruImportController(private val importService: FinanzguruImportService) {
+
+    @ExceptionHandler(ResponseStatusException::class)
+    fun invalidUpload(exception: ResponseStatusException): ProblemDetail =
+        ProblemDetail.forStatusAndDetail(exception.statusCode, exception.reason ?: "Invalid upload")
 
     @PostMapping("/api/imports/finanzguru", consumes = [MediaType.MULTIPART_FORM_DATA_VALUE])
     fun importCsv(
