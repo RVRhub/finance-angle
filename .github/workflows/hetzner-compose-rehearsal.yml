@@ -1,0 +1,31 @@
+name: Hetzner Compose rehearsal
+on:
+  push:
+    branches:
+      - verify/hetzner-compose-pr13
+jobs:
+  rehearsal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify startup and persistence with synthetic data
+        shell: bash
+        run: |
+          export FINANCE_ANGLE_DB_PASSWORD="$(openssl rand -hex 32)"
+          compose() { docker compose -p finance-angle-rehearsal -f docker-compose.hetzner.yml "$@"; }
+          compose config --quiet
+          compose up --build --wait --wait-timeout 180
+          compose ps
+          curl -fsS http://127.0.0.1:18080/actuator/health | jq -e '.status == "UP"'
+          curl -fsS -H 'Content-Type: application/json' \
+            -d '{"amount":12.34,"occurredAt":"2026-01-15T12:00:00Z","notes":"Synthetic deployment check"}' \
+            http://127.0.0.1:18080/api/transactions | jq -e '.amount == 12.34'
+          summary='http://127.0.0.1:18080/api/transactions/summary?period=MONTH&reference=2026-01-15T12:00:00Z'
+          curl -fsS "$summary" | jq -e '.totalAmount == 12.34'
+          compose down
+          compose up --wait --wait-timeout 180
+          curl -fsS "$summary" | jq -e '.totalAmount == 12.34'
+      - name: Print service logs on failure
+        if: failure()
+        run: FINANCE_ANGLE_DB_PASSWORD=unused docker compose -p finance-angle-rehearsal -f docker-compose.hetzner.yml logs --no-color
