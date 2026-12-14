@@ -1,0 +1,51 @@
+name: Money summary PostgreSQL smoke test
+on:
+  push:
+    branches:
+      - verify/money-summary
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the read-only summary against synthetic bookings
+        shell: bash
+        run: |
+          export FINANCE_ANGLE_DB_PASSWORD="$(openssl rand -hex 32)"
+          compose() { docker compose -p finance-angle-money-smoke -f docker-compose.hetzner.yml "$@"; }
+          compose up --build --wait --wait-timeout 180
+          base=http://127.0.0.1:18080
+          report() { curl -fsS "$base/api/money/summary"; }
+          upload() { curl -fsS -F "file=@$RUNNER_TEMP/bookings.csv" "$base/api/imports/finanzguru"; }
+          report | jq -e '.spending == null and .topCategories == [] and .dataThrough == null and .reportedBalance == null'
+          today=$(TZ=Europe/Berlin date +%F)
+          tomorrow=$(TZ=Europe/Berlin date -d tomorrow +%F)
+          previous_month=$(date -d "${today%??}01 - 1 day" +%F)
+          header='Buchungstag;Referenzkonto;Betrag;Kontostand;Waehrung;Analyse-Hauptkategorie;Analyse-Umbuchung;Buchungs-ID'
+          printf '%s\n' "$header" "$previous_month;demo;-90.00;150.00;EUR;Other;nein;past" \
+            "$tomorrow;demo;-1000.00;200.00;EUR;Future;nein;future" > "$RUNNER_TEMP/bookings.csv"
+          upload | jq -e '.imported == 2'
+          report | jq -e --arg past "$previous_month" '.spending == null and .dataThrough == $past'
+          printf '%s\n' "$header" "$today;demo;10.00;100.00;EUR;Income;nein;income" > "$RUNNER_TEMP/bookings.csv"
+          upload | jq -e '.imported == 1'
+          report | jq -e --arg today "$today" '.spending == 0 and .topCategories == [] and .dataThrough == $today'
+          printf '%s\n' "$header" \
+            "$today;demo;-60.00;100.00;EUR;Groceries;nein;one" \
+            "$today;demo;-50.00;100.00;EUR;;nein;two" \
+            "$today;demo;-40.00;100.00;EUR;Transport;nein;three" \
+            "$today;demo;-30.00;100.00;EUR;Home;nein;four" \
+            "$today;demo;-20.00;100.00;EUR;Health;nein;five" \
+            "$today;demo;-10.00;100.00;EUR;Books;nein;six" \
+            "$today;demo;-500.00;100.00;EUR;Internal;ja;transfer" > "$RUNNER_TEMP/bookings.csv"
+          upload | jq -e '.imported == 7'
+          report | jq -e --arg today "$today" \
+            '.spending == 210 and .dataThrough == $today and .stale == false
+             and [.topCategories[].name] == ["Groceries", "Uncategorized", "Transport", "Home", "Health"]
+             and .reportedBalance == {amount:100, date:$today}'
+          printf '%s\n' "$header" "$today;demo;1.00;101.00;EUR;Refund;nein;ambiguous" > "$RUNNER_TEMP/bookings.csv"
+          upload | jq -e '.imported == 1'
+          report | jq -e '.spending == 210 and .reportedBalance == null'
+      - name: Show logs on failure
+        if: failure()
+        run: FINANCE_ANGLE_DB_PASSWORD=unused docker compose -p finance-angle-money-smoke -f docker-compose.hetzner.yml logs --no-color
