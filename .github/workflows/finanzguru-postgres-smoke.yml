@@ -1,0 +1,41 @@
+name: Finanzguru PostgreSQL smoke test
+on:
+  push:
+    branches:
+      - verify/finanzguru-postgres-import
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify CSV upload, replay, and rollback
+        shell: bash
+        run: |
+          export FINANCE_ANGLE_DB_PASSWORD="$(openssl rand -hex 32)"
+          compose() { docker compose -p finance-angle-import-smoke -f docker-compose.hetzner.yml "$@"; }
+          compose up --build --wait --wait-timeout 180
+          header='Buchungstag;Referenzkonto;Name Referenzkonto;Betrag;Kontostand;Waehrung;Analyse-Hauptkategorie;Analyse-Unterkategorie;Analyse-Umbuchung;Buchungs-ID'
+          printf '%s\n' "$header" \
+            '15.12.2026;demo-account;Checking;-12.34;100.00;EUR;Freizeit;Sport;nein;demo-1' \
+            '15.12.2026;demo-account;Checking;-12.34;;EUR;Freizeit;Sport;ja;demo-2' > "$RUNNER_TEMP/demo.csv"
+          base=http://127.0.0.1:18080
+          curl -fsS -F "file=@$RUNNER_TEMP/demo.csv" "$base/api/imports/finanzguru" |
+            jq -e '.imported == 2 and .skipped == 0'
+          curl -fsS -F "file=@$RUNNER_TEMP/demo.csv" "$base/api/imports/finanzguru" |
+            jq -e '.imported == 0 and .skipped == 2'
+
+          printf '%s\n' "$header" \
+            '15.12.2026;demo-account;Checking;0.00;;EUR;Freizeit;Sport;nein;demo-0' \
+            '15.12.2026;demo-account;Checking;-99.00;;EUR;Freizeit;Sport;nein;demo-1' > "$RUNNER_TEMP/conflict.csv"
+          status=$(curl -sS -o "$RUNNER_TEMP/conflict.json" -w '%{http_code}' \
+            -F "file=@$RUNNER_TEMP/conflict.csv" "$base/api/imports/finanzguru")
+          test "$status" = 400
+          curl -fsS "$base/api/transactions/summary?period=MONTH&reference=2026-12-15T12:00:00Z" |
+            jq -e '.totalAmount == -24.68'
+          row_totals=$(compose exec -T db psql -U finance_angle -d finance_angle -Atc \
+            "SELECT count(*),sum(amount),count(finanzguru_reported_balance),count(*) FILTER (WHERE finanzguru_internal_transfer) FROM transactions WHERE source_type = 'FINANZGURU'")
+          test "$row_totals" = '2|-24.68|1|1'
+      - name: Show logs on failure
+        if: failure()
+        run: FINANCE_ANGLE_DB_PASSWORD=unused docker compose -p finance-angle-import-smoke -f docker-compose.hetzner.yml logs --no-color
