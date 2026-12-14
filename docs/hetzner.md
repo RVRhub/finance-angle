@@ -1,10 +1,10 @@
 # Finance Angle on Hetzner
 
-The Hetzner Compose project runs the Spring Boot backend and PostgreSQL. PostgreSQL uses a project-scoped named volume and has no published host port. The API listens on host loopback at port 18080. Use Docker Engine 28.0.0 or later for localhost port isolation. [Docker port publishing documentation](https://docs.docker.com/engine/network/port-publishing/)
+The Hetzner Compose project runs the Spring Boot backend and PostgreSQL 18. PostgreSQL uses a project-scoped named volume mounted at `/var/lib/postgresql` and has no published host port. The API listens on host loopback at port 18080. Use Docker Engine 28.0.0 or later for localhost port isolation. [Docker port publishing documentation](https://docs.docker.com/engine/network/port-publishing/)
 
 ## Rehearse on an isolated project
 
-Run these commands from the Finance Angle checkout on the rehearsal host. Use a host where loopback port 18080 is free. Store the database password outside the Git checkout and Docker build context.
+Run these commands from the Finance Angle checkout on the rehearsal host. Use a host where loopback port 18080 is free and a rehearsal project with a fresh PostgreSQL 18 volume. Store the database password outside the Git checkout and Docker build context.
 
 ```sh
 docker version --format '{{.Server.Version}}'
