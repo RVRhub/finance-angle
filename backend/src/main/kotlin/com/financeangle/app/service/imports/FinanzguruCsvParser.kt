@@ -1,6 +1,8 @@
 package com.financeangle.app.service.imports
 
 import com.github.doyaaaaaken.kotlincsv.dsl.csvReader
+import com.github.doyaaaaaken.kotlincsv.util.CSVFieldNumDifferentException
+import com.github.doyaaaaaken.kotlincsv.util.MalformedCSVException
 import java.math.BigDecimal
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -14,11 +16,17 @@ internal data class FinanzguruBooking(
     val account: String?,
     val reportedBalance: BigDecimal?,
     val description: String?,
-    val category: String?
+    val category: String?,
+    val subcategory: String?,
+    val accountName: String?,
+    val currency: String?,
+    val bookingId: String?,
+    val isInternalTransfer: Boolean?
 )
 
 internal class FinanzguruCsvParser(
-    private val decimalComma: Boolean = true
+    private val decimalComma: Boolean = false,
+    private val separator: Char = ';'
 ) {
     private val germanDate = DateTimeFormatter.ofPattern("dd.MM.uuuu")
         .withResolverStyle(ResolverStyle.STRICT)
@@ -29,10 +37,16 @@ internal class FinanzguruCsvParser(
     }
 
     fun parse(csv: String): List<FinanzguruBooking> {
-        val records = csvReader {
-            delimiter = ';'
-            skipEmptyLine = true
-        }.readAll(csv.removePrefix("\uFEFF"))
+        val records = try {
+            csvReader {
+                delimiter = separator
+                skipEmptyLine = true
+            }.readAll(csv.removePrefix("\uFEFF"))
+        } catch (_: CSVFieldNumDifferentException) {
+            throw IllegalArgumentException("CSV record column count does not match the header")
+        } catch (_: MalformedCSVException) {
+            throw IllegalArgumentException("CSV contains a malformed record")
+        }
         val headers = records.firstOrNull()?.map { it.trim().lowercase(Locale.ROOT) }
             ?: throw IllegalArgumentException("CSV header is missing")
         require(headers.size == headers.toSet().size) { "CSV contains duplicate headers" }
@@ -42,18 +56,29 @@ internal class FinanzguruCsvParser(
 
         return records.drop(1).mapIndexed { index, values ->
             try {
-                require(values.size == headers.size) { "Column count does not match the header" }
                 val fields = headers.zip(values).toMap()
+                val currency = fields.value("waehrung", "währung")?.uppercase(Locale.ROOT)
+                require(currency == null || currency == "EUR") { "Only EUR bookings are supported" }
                 FinanzguruBooking(
                     date = parseDate(fields.value("buchungstag")),
                     amount = parseAmount(fields.value("betrag"), "Betrag"),
-                    account = fields.value("konto", "referenzkonto"),
+                    account = fields.value("referenzkonto", "konto"),
                     reportedBalance = fields.value("kontostand")?.let { parseAmount(it, "Kontostand") },
                     description = fields.value("verwendungszweck"),
                     category = fields.value(
                         "kategorie", "analyse-hauptkategorie", "analyse-unterkategorie",
                         "hauptkategorie", "unterkategorie", "category"
-                    )
+                    ),
+                    subcategory = fields.value("analyse-unterkategorie", "unterkategorie"),
+                    accountName = fields.value("name referenzkonto"),
+                    currency = currency,
+                    bookingId = fields.value("buchungs-id"),
+                    isInternalTransfer = when (fields.value("analyse-umbuchung")?.lowercase(Locale.ROOT)) {
+                        null -> null
+                        "ja" -> true
+                        "nein" -> false
+                        else -> throw IllegalArgumentException("Analyse-Umbuchung must be ja or nein")
+                    }
                 )
             } catch (exception: IllegalArgumentException) {
                 throw IllegalArgumentException("CSV record ${index + 2}: ${exception.message}", exception)
