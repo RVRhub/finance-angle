@@ -30,3 +30,5 @@ finance-angle:
   ai:
     provider: noop
     recommendation-temperature: 0.2
+  finance-ask:
+    owner-token: ${FINANCE_ASK_OWNER_TOKEN:}
