@@ -10,6 +10,14 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
+internal val FINANCE_ZONE: ZoneId = ZoneId.of("Europe/Berlin")
+internal const val FINANZGURU_SOURCE = "source_type = 'FINANZGURU'"
+internal const val EXTERNAL_BOOKING = "finanzguru_internal_transfer IS NOT TRUE"
+internal const val SPENDING_CATEGORY = "COALESCE(NULLIF(BTRIM(finanzguru_category), ''), 'Uncategorized')"
+
+internal fun LocalDate.bookingBoundary() = atStartOfDay().atOffset(ZoneOffset.UTC)
+internal fun LocalDate.isStaleOn(today: LocalDate) = isBefore(today.minusDays(7))
+
 internal data class SpendingCategory(val name: String, val amount: BigDecimal)
 
 internal data class ReportedBalance(val amount: BigDecimal, val date: LocalDate)
@@ -29,28 +37,28 @@ internal class MoneySummaryService(private val jdbc: NamedParameterJdbcTemplate)
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun currentMonth(): MoneySummary {
-        val today = LocalDate.now(ZoneId.of("Europe/Berlin"))
+        val today = LocalDate.now(FINANCE_ZONE)
         val monthStart = today.withDayOfMonth(1)
         // The importer stores booking dates at UTC midnight, without a time of day.
         val dates = mapOf(
-            "monthStart" to monthStart.atStartOfDay().atOffset(ZoneOffset.UTC),
-            "tomorrow" to today.plusDays(1).atStartOfDay().atOffset(ZoneOffset.UTC)
+            "monthStart" to monthStart.bookingBoundary(),
+            "tomorrow" to today.plusDays(1).bookingBoundary()
         )
         val rows = jdbc.query(
             """
             WITH bookings AS (
                 SELECT occurred_at, amount, finanzguru_category, finanzguru_internal_transfer
                 FROM transactions
-                WHERE source_type = 'FINANZGURU' AND occurred_at < :tomorrow
+                WHERE $FINANZGURU_SOURCE AND occurred_at < :tomorrow
             ), coverage AS (
                 SELECT CAST(MAX(occurred_at) AT TIME ZONE 'UTC' AS date) AS data_through
                 FROM bookings
             ), categories AS (
-                SELECT COALESCE(NULLIF(BTRIM(finanzguru_category), ''), 'Uncategorized') AS name,
+                SELECT $SPENDING_CATEGORY AS name,
                        SUM(-amount) AS spending
                 FROM bookings
                 WHERE occurred_at >= :monthStart AND amount < 0
-                    AND finanzguru_internal_transfer IS NOT TRUE
+                    AND $EXTERNAL_BOOKING
                 GROUP BY 1
             ), top_categories AS (
                 SELECT name, spending, SUM(spending) OVER () AS total
@@ -83,7 +91,7 @@ internal class MoneySummaryService(private val jdbc: NamedParameterJdbcTemplate)
                 row.name?.let { SpendingCategory(it, checkNotNull(row.spending)) }
             },
             dataThrough = dataThrough,
-            stale = dataThrough?.isBefore(today.minusDays(7)),
+            stale = dataThrough?.isStaleOn(today),
             reportedBalance = reportedBalance(dates)
         )
     }
@@ -95,7 +103,7 @@ internal class MoneySummaryService(private val jdbc: NamedParameterJdbcTemplate)
                 SELECT occurred_at, finanzguru_account, finanzguru_reported_balance,
                        DENSE_RANK() OVER (PARTITION BY finanzguru_account ORDER BY occurred_at DESC) AS day_rank
                 FROM transactions
-                WHERE source_type = 'FINANZGURU' AND occurred_at < :tomorrow
+                WHERE $FINANZGURU_SOURCE AND occurred_at < :tomorrow
             ), account_balances AS (
                 SELECT occurred_at,
                        CASE WHEN COUNT(finanzguru_reported_balance) = COUNT(*)
