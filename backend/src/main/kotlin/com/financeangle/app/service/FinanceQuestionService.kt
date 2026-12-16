@@ -35,7 +35,7 @@ internal class FinanceQuestionService(
         .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
         .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
 
-    private val executor = ThreadPoolExecutor(0, 2, 30, TimeUnit.SECONDS, SynchronousQueue())
+    private val executor = ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, SynchronousQueue())
 
     @PreDestroy
     fun shutdown() {
@@ -56,7 +56,7 @@ internal class FinanceQuestionService(
             throw FinanceQuestionError(HttpStatus.SERVICE_UNAVAILABLE, "Financial question model is busy.")
         }
         try {
-            return task.get(timeoutMs, TimeUnit.MILLISECONDS)
+            return task.get(timeoutMs.coerceAtMost(30_000), TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
             task.cancel(true)
             throw FinanceQuestionError(HttpStatus.GATEWAY_TIMEOUT, "Financial question model timed out.")

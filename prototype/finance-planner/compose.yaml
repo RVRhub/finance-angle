@@ -1,0 +1,58 @@
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: finance_angle
+      POSTGRES_USER: finance_angle
+      POSTGRES_PASSWORD: ${FINANCE_PLANNER_FIXTURE_DB_PASSWORD:?Set a synthetic database password}
+    tmpfs:
+      - /var/lib/postgresql
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "finance_angle"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  app:
+    build:
+      context: ../..
+      dockerfile: backend/Dockerfile
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/finance_angle
+      SPRING_DATASOURCE_USERNAME: finance_angle
+      SPRING_DATASOURCE_PASSWORD: ${FINANCE_PLANNER_FIXTURE_DB_PASSWORD:?Set a synthetic database password}
+      FINANCE_ASK_OWNER_TOKEN: ${FINANCE_PLANNER_FIXTURE_OWNER_TOKEN:?Set a synthetic owner token}
+      FINANCE_ASK_MODEL_ENABLED: ${FINANCE_ASK_MODEL_ENABLED:-false}
+      FINANCE_ASK_PLANNER_TOKEN: ${FINANCE_PLANNER_FIXTURE_WORKER_TOKEN:?Set a synthetic worker token}
+      FINANCE_ASK_MODEL_TIMEOUT_MS: "30000"
+    networks: [data, planner]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/actuator/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 40
+
+  finance-planner:
+    build: .
+    environment:
+      PLANNER_TOKEN: ${FINANCE_PLANNER_FIXTURE_WORKER_TOKEN:?Set a synthetic worker token}
+      UNRELATED_FIXTURE_CREDENTIAL: synthetic-canary-not-a-credential
+    networks: [planner]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=8m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 1
+
+networks:
+  data:
+    internal: true
+  planner:
+    internal: true
