@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["tool", "month", "compareMonth"],
+  "properties": {
+    "tool": {
+      "type": "string",
+      "enum": ["CURRENT_SUMMARY", "MONTHLY_CASH_FLOW", "CATEGORY_TOTALS", "COMPARE_PERIODS", "UNSUPPORTED"]
+    },
+    "month": {"anyOf": [{"type": "string", "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$"}, {"type": "null"}]},
+    "compareMonth": {"anyOf": [{"type": "string", "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$"}, {"type": "null"}]}
+  }
+}
