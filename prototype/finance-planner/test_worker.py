@@ -91,3 +91,16 @@ class WorkerAdmissionTest(unittest.TestCase):
                 self.assertEqual(first.result()[0], 200)
             self.assertEqual(self.request()[0], 200)
             self.assertEqual(self.request(), (429, b""))
+
+    def test_failed_auth_preflight_does_not_spend_an_attempt(self):
+        def check_auth(deadline):
+            raise ValueError("synthetic authentication failure")
+
+        self.server.check_planner = check_auth
+        with patch("worker.plan_with_fixture") as fixture:
+            self.assertEqual(self.request(authorized=False), (401, b""))
+            self.assertEqual(self.request(question=" "), (400, b""))
+            self.assertEqual(self.request(), (503, b""))
+            fixture.assert_not_called()
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT attempts FROM budget").fetchone())
