@@ -13,9 +13,9 @@ import org.springframework.stereotype.Service
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeParseException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -35,7 +35,8 @@ internal class FinanceQuestionService(
         .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
         .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
 
-    private val executor = ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, SynchronousQueue())
+    // A caller can receive the previous result before the worker reaches the queue again.
+    private val executor = ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, ArrayBlockingQueue(1))
 
     @PreDestroy
     fun shutdown() {
