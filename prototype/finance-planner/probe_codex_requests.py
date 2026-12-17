@@ -23,6 +23,7 @@ REPLY = b'{"error":{"message":"synthetic upstream unavailable","type":"server_er
 
 class MockUpstream(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 5
 
     def log_message(self, *_):
         pass
@@ -32,9 +33,7 @@ class MockUpstream(BaseHTTPRequestHandler):
         if method == "POST":
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
         upgraded = self.headers.get("Upgrade", "").lower() == "websocket"
-        self.server.requests[method, self.path.split("?", 1)[0], upgraded] += 1
-        if method == "POST" and self.path == REQUEST_PATH:
-            self.server.post_connections.add(self.client_address)
+        self.server.record_request(method, self.path.split("?", 1)[0], upgraded, self.client_address)
         if self.path.startswith("/backend-api/wham/accounts/check"):
             status = 200
             reply = json.dumps({"accounts": [{
@@ -62,6 +61,35 @@ class MockUpstream(BaseHTTPRequestHandler):
 
     do_GET = send_fixture
     do_POST = send_fixture
+
+
+class MockServer(ThreadingHTTPServer):
+    daemon_threads = False
+    allow_reuse_port = False
+
+    def __init__(self, context, reject_auth):
+        self.reject_auth = reject_auth
+        self._stats_lock = threading.Lock()
+        self._requests = Counter()
+        self._post_connections = set()
+        super().__init__(("127.0.0.1", 443), MockUpstream)
+        try:
+            self.socket = context.wrap_socket(
+                self.socket, server_side=True, do_handshake_on_connect=False,
+            )
+        except (OSError, ValueError):
+            self.server_close()
+            raise
+
+    def record_request(self, method, path, upgraded, address):
+        with self._stats_lock:
+            self._requests[method, path, upgraded] += 1
+            if (method, path, upgraded) == ("POST", REQUEST_PATH, False):
+                self._post_connections.add(address)
+
+    def stats(self):
+        with self._stats_lock:
+            return self._requests.copy(), len(self._post_connections)
 
 
 def synthetic_token(signature="initial"):
@@ -95,7 +123,7 @@ def write_auth(home):
     auth.chmod(0o600)
 
 
-def run_case(server, label, extra_args, reject_auth=False):
+def run_case(context, label, extra_args, reject_auth=False):
     with tempfile.TemporaryDirectory(dir="/run/planner") as workdir:
         home = Path(workdir) / "codex"
         home.mkdir(mode=0o700)
@@ -112,23 +140,28 @@ def run_case(server, label, extra_args, reject_auth=False):
         login = subprocess.run([CODEX, *CODEX_AUTH, "login", "status"], env=env, capture_output=True,
                                check=True, timeout=5)
         assert not login.stdout and login.stderr.strip() == b"Logged in using ChatGPT"
-        server.reject_auth = reject_auth
-        server.requests.clear()
-        server.post_connections.clear()
-        started = time.monotonic()
         command = (*CODEX_EXEC[:-1], *extra_args, "-")
-        try:
-            result = subprocess.run(command, env=env, cwd=workdir, capture_output=True,
-                                    input=planner_input({"question": "Synthetic summary", "today": "2026-12-17"}),
-                                    timeout=29)
-            status = result.returncode
-            if b"reserved built-in provider IDs" in result.stderr:
-                print("CLI rejected the built-in provider override")
-        except subprocess.TimeoutExpired:
-            status = "deadline"
-        print(label, "status", status, "elapsed_s", round(time.monotonic() - started, 2),
-              "requests", dict(server.requests), "post_connections", len(server.post_connections))
-        return server.requests["POST", REQUEST_PATH, False]
+        with MockServer(context, reject_auth) as server:
+            listener = threading.Thread(target=server.serve_forever)
+            listener.start()
+            started = time.monotonic()
+            try:
+                result = subprocess.run(
+                    command, env=env, cwd=workdir, capture_output=True,
+                    input=planner_input({"question": "Synthetic summary", "today": "2026-12-17"}),
+                    timeout=29,
+                )
+                elapsed = time.monotonic() - started
+            finally:
+                server.shutdown()
+                listener.join()
+        # server_close has joined the non-daemon handlers, including keep-alive connections.
+        if b"reserved built-in provider IDs" in result.stderr:
+            print("CLI rejected the built-in provider override")
+        requests, post_connections = server.stats()
+        print(label, "status", result.returncode, "elapsed_s", round(elapsed, 2),
+              "requests", dict(requests), "post_connections", post_connections)
+        return requests["POST", REQUEST_PATH, False]
 
 
 def main():
@@ -138,36 +171,28 @@ def main():
         raise SystemExit("Both mock hosts must resolve to loopback.")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(FIXTURE / "synthetic.pem", FIXTURE / "synthetic.key")
-    with ThreadingHTTPServer(("127.0.0.1", 443), MockUpstream) as server:
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        server.requests = Counter()
-        server.post_connections = set()
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            baseline = run_case(server, "PR #23 flags", ())
-            override = run_case(server, "zero retry override", (
-                "-c", "model_providers.openai.name='OpenAI'",
-                "-c", "model_providers.openai.wire_api='responses'",
-                "-c", "model_providers.openai.request_max_retries=0",
-                "-c", "model_providers.openai.stream_max_retries=0",
-                "-c", "model_providers.openai.supports_websockets=false",
-            ))
-            alias = (
-                "-c", "model_provider='finance-synthetic'",
-                "-c", "model_providers.finance-synthetic.name='OpenAI'",
-                "-c", "model_providers.finance-synthetic.requires_openai_auth=true",
-                "-c", "model_providers.finance-synthetic.wire_api='responses'",
-                "-c", "model_providers.finance-synthetic.request_max_retries=0",
-                "-c", "model_providers.finance-synthetic.stream_max_retries=0",
-                "-c", "model_providers.finance-synthetic.supports_websockets=false",
-            )
-            alias_500 = run_case(server, "custom alias with zero retries", alias)
-            alias_401 = run_case(server, "custom alias with zero retries and 401/refresh",
-                                 (*alias, "-c", "analytics.enabled=false"), reject_auth=True)
-            print("peak_child_rss_kib", resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
-            assert baseline > 1 and override == 0 and alias_500 == 1 and alias_401 > 1
-        finally:
-            server.shutdown()
+    baseline = run_case(context, "PR #23 flags", ())
+    override = run_case(context, "zero retry override", (
+        "-c", "model_providers.openai.name='OpenAI'",
+        "-c", "model_providers.openai.wire_api='responses'",
+        "-c", "model_providers.openai.request_max_retries=0",
+        "-c", "model_providers.openai.stream_max_retries=0",
+        "-c", "model_providers.openai.supports_websockets=false",
+    ))
+    alias = (
+        "-c", "model_provider='finance-synthetic'",
+        "-c", "model_providers.finance-synthetic.name='OpenAI'",
+        "-c", "model_providers.finance-synthetic.requires_openai_auth=true",
+        "-c", "model_providers.finance-synthetic.wire_api='responses'",
+        "-c", "model_providers.finance-synthetic.request_max_retries=0",
+        "-c", "model_providers.finance-synthetic.stream_max_retries=0",
+        "-c", "model_providers.finance-synthetic.supports_websockets=false",
+    )
+    alias_500 = run_case(context, "custom alias with zero retries", alias)
+    alias_401 = run_case(context, "custom alias with zero retries and 401/refresh",
+                         (*alias, "-c", "analytics.enabled=false"), reject_auth=True)
+    print("peak_child_rss_kib", resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    assert baseline > 1 and override == 0 and alias_500 == 1 and alias_401 > 1
 
 
 if __name__ == "__main__":
