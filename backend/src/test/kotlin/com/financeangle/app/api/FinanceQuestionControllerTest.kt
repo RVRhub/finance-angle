@@ -26,6 +26,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetu
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -214,6 +215,41 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
     }
 
     @Test
+    fun `should reject overlapping questions even while a timed out worker is stopping`() {
+        val entered = CountDownLatch(1)
+        val interrupted = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val caller = Executors.newSingleThreadExecutor()
+        val provider = DefaultListableBeanFactory().apply { registerSingleton("synthetic", model) }
+            .getBeanProvider(FinanceQuestionModel::class.java)
+        val boundedService = FinanceQuestionService(provider, data, json, 1_000)
+        val boundedMvc = standaloneSetup(FinanceQuestionController(boundedService, json, "synthetic-owner")).build()
+        model.reply = { _, _ ->
+            entered.countDown()
+            try {
+                finish.await()
+            } catch (_: InterruptedException) {
+                interrupted.countDown()
+                check(finish.await(5, TimeUnit.SECONDS))
+            }
+            """{"tool":"CURRENT_SUMMARY"}"""
+        }
+        try {
+            val first = caller.submit<Int> { boundedMvc.perform(ask()).andReturn().response.status }
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue()
+            boundedMvc.perform(ask()).andExpect(status().isServiceUnavailable)
+            assertThat(first.get(3, TimeUnit.SECONDS)).isEqualTo(504)
+            assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue()
+            boundedMvc.perform(ask()).andExpect(status().isServiceUnavailable)
+            assertThat(model.calls.get()).isEqualTo(1)
+        } finally {
+            finish.countDown()
+            caller.shutdownNow()
+            boundedService.shutdown()
+        }
+    }
+
+    @Test
     fun `should return safe errors when the model is disabled fails or times out`() {
         val absentModel = DefaultListableBeanFactory().getBeanProvider(FinanceQuestionModel::class.java)
         val disabled = FinanceQuestionService(absentModel, data, json, 500)
@@ -278,7 +314,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         @Volatile
         var reply: (String, LocalDate) -> String = { _, _ -> error("Missing synthetic model output") }
 
-        override fun selectRead(question: String, today: LocalDate): String {
+        override fun selectRead(question: String, today: LocalDate, deadlineNanos: Long): String {
             calls.incrementAndGet()
             return reply(question, today)
         }

@@ -47,3 +47,27 @@ rehearsal down
 ```
 
 Use a dedicated environment file and the default `finance-angle` Compose project name for production after rollout approval. Metal Man connectivity will be verified from its runtime when the bot integration is wired.
+
+## Finance question planner
+
+The production Compose file forwards these variables to the backend.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `FINANCE_ASK_MODEL_ENABLED` | `false` | Enables inference only after separate owner approval |
+| `FINANCE_ASK_OWNER_TOKEN` | Empty | Authenticates the owner service to `POST /api/finance/ask` |
+| `FINANCE_ASK_OPENAI_API_KEY` | Empty | Authenticates the backend to the dedicated OpenAI API project |
+
+Keep the production environment file outside the checkout and Docker build context, readable only by the deployment account (mode `0600`). Provision the owner token and API key through that file after approval. Keep inference disabled until the owner approves activation. When validating the production environment file, pass it with `--env-file` and use `config --quiet` to suppress rendered credentials.
+
+Run this command from the checkout to validate the disabled configuration with synthetic values. It only renders and validates the Compose configuration.
+
+```sh
+FINANCE_ANGLE_DB_PASSWORD=synthetic-db-password \
+FINANCE_ASK_MODEL_ENABLED=false \
+FINANCE_ASK_OWNER_TOKEN=synthetic-owner-token \
+FINANCE_ASK_OPENAI_API_KEY=synthetic-api-key \
+docker compose --env-file /dev/null -f docker-compose.hetzner.yml config --quiet
+```
+
+To disable inference after a future activation, set `FINANCE_ASK_MODEL_ENABLED=false` and recreate the backend container so it receives the updated environment. Keep the existing PostgreSQL volume and usage ledger. [Planner limits and verification](finance-question-planner.md)

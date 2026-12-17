@@ -80,7 +80,15 @@ class SpringAiFinanceQuestionModelTest {
                 reply.waitFor?.await(5, TimeUnit.SECONDS)
                 val bytes = reply.body.toByteArray()
                 it.sendResponseHeaders(reply.status, bytes.size.toLong())
-                it.responseBody.write(bytes)
+                if (reply.dripBody) {
+                    bytes.forEach { byte ->
+                        it.responseBody.write(byte.toInt())
+                        it.responseBody.flush()
+                        Thread.sleep(25)
+                    }
+                } else {
+                    it.responseBody.write(bytes)
+                }
             }
         }
         server.start()
@@ -216,6 +224,30 @@ class SpringAiFinanceQuestionModelTest {
     }
 
     @Test
+    fun `should cancel a trickling response at the caller deadline and retain its lease`() {
+        response.set(Reply(200, completion(validPlan), dripBody = true))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+        val attempt = workers.submit {
+            assertStatus(HttpStatus.GATEWAY_TIMEOUT) { model.selectRead("Show spending", today, deadline) }
+        }
+        attempt.get(2, TimeUnit.SECONDS)
+        assertThat(calls.get()).isEqualTo(1)
+        assertThat(attempts()).isEqualTo(1)
+        withModel { replacement ->
+            assertStatus(HttpStatus.SERVICE_UNAVAILABLE) { replacement.selectRead("Show spending", today) }
+        }
+    }
+
+    @Test
+    fun `should skip reservation and dispatch when the caller deadline has expired`() {
+        assertStatus(HttpStatus.GATEWAY_TIMEOUT) {
+            model.selectRead("Show spending", today, System.nanoTime() - 1)
+        }
+        assertThat(calls.get()).isZero()
+        assertThat(attempts()).isZero()
+    }
+
+    @Test
     fun `should enforce the UTC day and month limits after reopening accounting`() {
         val day = utcDay()
         repeat(19) { seed(day, "0.001") }
@@ -255,6 +287,9 @@ class SpringAiFinanceQuestionModelTest {
         assertStatus(HttpStatus.SERVICE_UNAVAILABLE) { model.selectRead("Show spending", today) }
         assertThat(calls.get()).isZero()
     }
+
+    private fun SpringAiFinanceQuestionModel.selectRead(question: String, today: LocalDate) =
+        selectRead(question, today, System.nanoTime() + TimeUnit.SECONDS.toNanos(30))
 
     private fun createModel(timeout: Duration = Duration.ofSeconds(3), key: String = "synthetic-openai") =
         SpringAiFinanceQuestionModel(
@@ -301,7 +336,12 @@ class SpringAiFinanceQuestionModelTest {
         "message":{"role":"assistant","content":${json.writeValueAsString(content)}$fields}}]}
     """.trimIndent()
 
-    private data class Reply(val status: Int, val body: String, val waitFor: CountDownLatch? = null)
+    private data class Reply(
+        val status: Int,
+        val body: String,
+        val waitFor: CountDownLatch? = null,
+        val dripBody: Boolean = false
+    )
 
     private companion object {
         const val validPlan = """{"tool":"CURRENT_SUMMARY","month":null,"compareMonth":null}"""

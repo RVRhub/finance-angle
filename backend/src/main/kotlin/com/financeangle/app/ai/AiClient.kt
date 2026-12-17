@@ -9,5 +9,5 @@ interface AiClient {
 
 // A question model receives only the question and calendar context. It selects a read as JSON.
 internal fun interface FinanceQuestionModel {
-    fun selectRead(question: String, today: LocalDate): String
+    fun selectRead(question: String, today: LocalDate, deadlineNanos: Long): String
 }
