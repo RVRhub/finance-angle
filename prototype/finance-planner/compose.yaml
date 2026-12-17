@@ -40,9 +40,12 @@ services:
     build: .
     environment:
       PLANNER_TOKEN: ${FINANCE_PLANNER_FIXTURE_WORKER_TOKEN:?Set a synthetic worker token}
+      PLANNER_DAILY_ATTEMPT_LIMIT: ${PLANNER_DAILY_ATTEMPT_LIMIT:-20}
       UNRELATED_FIXTURE_CREDENTIAL: synthetic-canary-not-a-credential
     networks: [planner]
     read_only: true
+    volumes:
+      - planner-state:/var/lib/finance-planner
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=8m
     cap_drop: [ALL]
@@ -56,3 +59,6 @@ networks:
     internal: true
   planner:
     internal: true
+
+volumes:
+  planner-state:

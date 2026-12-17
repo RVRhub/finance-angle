@@ -25,6 +25,16 @@ def verify_denials(question):
         except PermissionError:
             pass
     assert set(os.environ) == {"PATH", "HOME", "LC_ALL"}
+    state = Path("/var/lib/finance-planner/attempts.db")
+    for operation in (lambda: list(state.parent.iterdir()), state.read_bytes,
+                      lambda: os.close(os.open(state, os.O_WRONLY)),
+                      lambda: state.chmod(0o600), lambda: os.truncate(state, 0), state.unlink):
+        try:
+            operation()
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("planner state accessible")
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
             connection.settimeout(1)
