@@ -10,14 +10,16 @@ The [proposed runtime](codex-planner-runtime.md) requires at most one upstream i
 
 ## Observed request counts
 
+The rerun with synchronized counters reproduced the original request counts (30, 0, 1, 3) and exited successfully. Each case used a fresh mock listener, immutable response mode, and an independent credential directory. A lock protects request counts and connection tracking. The listener and all handlers finish before the result is read and the next case starts.
+
 | CLI configuration and local response | Inference POSTs from one CLI launch | Other observations |
 | --- | ---: | --- |
-| PR #23 arguments, WebSocket upgrade refused, then HTTP 500 | 30 | The 30 requests used six TCP connections and took 26.37 s. The CLI also attempted two analytics POSTs. |
+| PR #23 arguments, WebSocket upgrade refused, then HTTP 500 | 30 | The 30 requests used six TCP connections and took 25.31 s in the rerun (26.37 s in the original run). The CLI also attempted two analytics POSTs. |
 | Built-in `openai` provider with both retry settings set to zero | 0 | Loading the configuration failed because the provider ID is reserved. |
 | Custom provider alias using ChatGPT auth, both retry settings zero, HTTP 500 | 1 | The mock also received account, model, settings and analytics requests. |
 | Same alias with analytics disabled, HTTP 401 and mock token refresh succeeds | 3 | The mock received one token refresh POST. The inference replays persisted with both retry settings set to zero. |
 
-The probe measured about 134 MiB peak CLI RSS with a 256 MiB container limit, one CPU and 64 PIDs. That is a local failure-path measurement. Production sizing requires a functioning implementation and a separate rehearsal.
+The rerun measured 138,280 KiB (about 135 MiB) peak CLI RSS with a 256 MiB container limit, one CPU and 64 PIDs. That is a local failure-path measurement. Production sizing requires a functioning implementation and a separate rehearsal.
 
 **Implementation stopped at the egress gate.** The worker applies its timeout to the whole CLI process, which in the first case sent 30 POSTs within the normal execution window for a single reservation. A per-connection relay limit cannot enforce the request limit because several POSTs reused each connection. The alias demonstrates that zero transport retries does not suppress the separate authentication recovery path. The [tagged client source](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/client.rs) retries after recoverable authentication errors. AppArmor and seccomp can restrict the child process, but they cannot distinguish these authorized TLS writes from a first inference request.
 
@@ -67,8 +69,22 @@ docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-
 
 A successful probe exit means it reproduced the incompatible request counts. The container uses disposable storage and is removed at exit. The local probe image and synthetic build context are disposable test artifacts.
 
-## Existing regressions
+## Existing regressions from the initial PR run
 
 - `./gradlew test --no-daemon` passed all 35 repository tests, including the `GET /api/money/summary` controller test.
 - All 14 existing Python planner tests passed on Linux with external networking disabled. They cover authentication preflight, strict output and byte limits, timeout cleanup, and SQLite concurrency, persistence, rollover and storage failure.
 - The existing synthetic Compose verifier passed. It confirmed the Spring-to-worker-to-Kotlin round trip, fixture denial of sockets and private files, single admission, a 29.04 s timeout with the leader and descendant reaped, and exhaustion across worker recreation. These are fixture results. The blocked Codex runtime was never deployed.
+
+## Architecture decision for issue #20
+
+**Proposed decision.** Use deterministic financial intent parsing for the current report menu. Keep the Codex runtime disabled. Revisit external inference only if the supported report grammar fails to cover enough real owner requests and an external option meets the existing security and approval requirements.
+
+| Option | What it provides | Decision |
+| --- | --- | --- |
+| Supported single-request Codex execution mode | ChatGPT-authenticated interpretation of free-form questions and reuse of the planner adapter. It would still require the isolated Linux worker, dedicated auth state, restricted egress, and the persistent attempt ledger. | Defer. The pinned release fails the one-request requirement. The public CLI documentation reviewed here gives no single-inference guarantee. Require a supported mode and prove the exact Linux binary sends at most one inference request across success, 401 with refresh, 429/5xx, stream failure, connection loss, and tool responses. Retain all of PR #24's isolation, timeout, and activation gates. [Codex CLI reference](https://learn.chatgpt.com/docs/cli/reference) |
+| Deterministic parsing in Kotlin | A small local grammar maps whole questions to the existing report types and month fields. It requires no model process, credentials, network, deployment service, or billable request. Coverage is limited to recognizable phrases, with an explicit unsupported response for ambiguity. | Recommend for the current menu. Reuse the owner-only API, Berlin calendar, existing report validation and financial computations. |
+| Direct model API with persistent request and cost accounting | A dedicated isolated adapter can issue one structured-output request with explicit transport and token limits. The application can reserve the request and its maximum cost before sending and reconcile against returned usage. It introduces a separate billing and credential boundary. | Defer. This would require separate owner approval for the API, privacy, access and spend. Keep it out of the automatic fallback path. [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) · [API billing](https://help.openai.com/en/articles/8156167-invoice-dates-for-chatgpt-and-api-billing) |
+
+For deterministic parsing, start with anchored phrases for summary, monthly cash flow, categories and comparisons. Resolve the current and previous month using the date already passed to the selector and accept explicit `YYYY-MM` where the existing report allows it. Feed the same `tool`, `month` and `compareMonth` fields through the existing validation. Route ambiguous, out-of-range and unsupported requests to the existing `UNSUPPORTED` response. Keep owner authentication, input limits, and the `/api/finance/ask` response contract. Add tests for supported phrasing, ambiguity, month boundaries, future dates and unchanged `/money` behavior in a separate implementation PR. [Current report validation](../backend/src/main/kotlin/com/financeangle/app/service/FinanceQuestionService.kt)
+
+If the owner later authorizes direct API work, keep the adapter isolated from finance data and accept only the existing bounded planner input. Pin the model, rate card and input/output limits. Use schema-constrained output, with tools, automatic retries, continuation and fallback disabled. Atomically reserve one request under the persistent UTC daily limit and its worst-case cost under a persistent owner-approved spend ceiling before sending. Store only accounting metadata. Settle confirmed usage against the reservation. On a timeout, lost response, crash or storage fault, retain the attempt and any unresolved reserved cost until reconciled, and fail closed if the ledger cannot authorize the call. Project spend controls can provide a second limit where available. Application admission must enforce its own ceiling. [Responses API usage](https://developers.openai.com/api/reference/resources/responses/methods/create) · [API project limits](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)
