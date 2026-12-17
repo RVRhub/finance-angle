@@ -41,3 +41,68 @@ The worker commits an attempt before launching the fixture. The database stores 
 ## Before a Hetzner rollout
 
 Obtain owner approval for a separate planner runtime and review the service authentication, network routing, OS isolation, persistent storage and shutdown behavior on the target Linux host. Replace the fixture with a pinned CLI and dedicated ChatGPT login. Verify the approved model, login method, account allowance and billing settings. Add authenticated encrypted transport, allowlisted inference/authentication egress and independent enforcement that tools, connectors, and MCP are unavailable to model input. The fixture denies all subprocess sockets. A real request would disclose the question text and Berlin date, and the question itself can contain sensitive details.
+
+## Codex CLI adapter
+
+The worker defaults to the synthetic fixture. Selecting `PLANNER_MODE=codex` on
+the worker in this checkout stops startup with an isolation error. The Codex
+adapter can run only when trusted worker code supplies an approved isolated
+process launcher. The lab image contains neither that launcher nor a Codex
+binary or credentials. Keep `FINANCE_ASK_MODEL_ENABLED=false` outside the lab.
+The adapter has no provider or fixture fallback.
+
+The adapter targets Codex CLI 0.178.0 and pins `gpt-6-luna`. The installed CLI
+help accepted the selected non-interactive options. Luna is listed in the
+release catalog and OpenAI documents it as an efficient model for focused
+tasks. Entitlement for the eventual dedicated ChatGPT account still needs
+verification. [Codex model guide](https://learn.chatgpt.com/docs/models?surface=cli)
+[0.178.0 model catalog](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/models-manager/models.json)
+
+The fixed command uses `exec`, `--ephemeral`, `--output-schema`, and `-` for
+stdin. It runs in an empty working directory with a dedicated `CODEX_HOME` and
+a replacement environment. It ignores user config and rules, disables shell
+tools, hooks, plugins, apps, subagents and web search, and sets read-only CLI
+sandboxing and no interactive approvals. The launcher's OS policy must enforce
+isolation independently of these CLI settings. [Non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
+
+The worker checks the pinned version and requires the CLI's ChatGPT login
+status before reserving an attempt. The status check classifies local login
+state. It cannot verify current server-side authorization or entitlement.
+The inference invocation also forces ChatGPT authentication and receives no
+API-key or inherited credential variables. An inference error consumes the
+reserved attempt. One admission lock and one deadline cover the preflight
+and inference, including process-group cleanup. The same SQLite counter
+caps inference attempts at 20 per UTC day. The worker strictly validates the
+final response from stdout, caps stdout at 512 bytes and Codex diagnostic
+stderr at 16 KiB, and discards diagnostics. [Authentication](https://learn.chatgpt.com/docs/auth?surface=cli)
+[0.178.0 login implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/cli/src/login.rs)
+
+### Requirements for owner approval before activation
+
+- Provision a dedicated ChatGPT login and a private credential store for the
+  pinned Linux CLI. Keep authentication, refresh and rotation inside the
+  approved boundary. Verify account and workspace access to Luna and review
+  paid-credit settings before approving a live test. Usage draws on the
+  ChatGPT plan allowance. The daily attempt cap does not cap monetary spend.
+- Provide narrowly restricted egress for CLI inference and token refresh.
+  The lab's internal network and fixture seccomp policy deny this today.
+  An isolated CLI runtime with an independently enforced egress policy needs
+  review before any configuration, network or permission change. Verify DNS
+  and TLS boundaries and account for CLI retries and reconnects.
+- Verify that every preflight and inference process is confined to the pinned
+  binary, static schema, an empty workspace, dedicated auth state and necessary
+  runtime files. Test enforcement against arbitrary executions, tools and
+  connector access, unrelated network destinations, access to the parent
+  worker and budget volume, financial data, host home, and repositories.
+  Require process-group containment and bounded startup, resources and
+  teardown. Use an ephemeral writable area for transient CLI state and verify
+  that diagnostics, prompts and session material are not retained there.
+- Review provider-side handling of the owner question before enabling. The
+  adapter passes the owner's question, the Berlin date and static planner
+  instructions and schema. The question itself can contain sensitive details.
+  Ephemeral CLI sessions limit local session persistence only.
+
+Automated tests launch synthetic subprocesses in place of Codex to exercise
+the command vector, stdin, authentication gate, bounded output and timeout
+cleanup. Run the full Python suite on Linux with
+`python3 -m unittest discover -s prototype/finance-planner -v`.

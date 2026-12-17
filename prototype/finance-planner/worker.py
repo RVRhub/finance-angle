@@ -28,6 +28,28 @@ INSTRUCTIONS = (
     "Use UNSUPPORTED for balances, actions, or requests outside the report types."
 )
 MAX_OUTPUT = 512
+MAX_CODEX_DIAGNOSTICS = 16 * 1024
+CODEX = "/opt/finance-planner/bin/codex"
+CODEX_WORKDIR = "/run/finance-planner/empty"
+CODEX_HOME = "/run/finance-planner/codex"
+CODEX_MODEL = "gpt-6-luna"
+CODEX_AUTH = (
+    "-c", 'forced_login_method="chatgpt"',
+    "-c", 'cli_auth_credentials_store="file"',
+)
+CODEX_EXEC = (
+    CODEX, *CODEX_AUTH,
+    "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--strict-config",
+    "-c", 'approval_policy="never"',
+    "-c", 'model_provider="openai"',
+    "-c", 'web_search="disabled"',
+    "-c", 'mcp_servers={}',
+    "--disable", "shell_tool", "--disable", "apps", "--disable", "plugins",
+    "--disable", "remote_plugin", "--disable", "hooks", "--disable", "multi_agent_v2",
+    "--disable", "goals", "--disable", "shell_snapshot",
+    "--sandbox", "read-only", "--skip-git-repo-check", "--color", "never",
+    "--model", CODEX_MODEL, "--output-schema", str(SCHEMA), "-",
+)
 MAX_REQUEST = 8192
 MAX_DEADLINE = 30
 CLEANUP_BUDGET = 1
@@ -65,7 +87,7 @@ def remaining(deadline):
     return seconds
 
 
-def exchange(proc, payload, deadline):
+def exchange(proc, payload, deadline, stderr_limit):
     output = {"stdout": bytearray(), "stderr": bytearray()}
     with selectors.DefaultSelector() as selector:
         for pipe, label in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
@@ -81,10 +103,11 @@ def exchange(proc, payload, deadline):
                         continue
                 else:
                     buffer = output[label]
-                    chunk = os.read(pipe.fileno(), MAX_OUTPUT + 1 - len(buffer))
+                    limit = MAX_OUTPUT if label == "stdout" else stderr_limit
+                    chunk = os.read(pipe.fileno(), limit + 1 - len(buffer))
                     if chunk:
                         buffer.extend(chunk)
-                        if len(buffer) > MAX_OUTPUT:
+                        if len(buffer) > limit:
                             raise ValueError("CLI output limit exceeded")
                         continue
                 selector.unregister(pipe)
@@ -95,7 +118,7 @@ def exchange(proc, payload, deadline):
         if exit_info is not None:
             if exit_info.si_code != os.CLD_EXITED or exit_info.si_status != 0:
                 raise ValueError("CLI failed")
-            return bounded_plan(output["stdout"])
+            return output["stdout"], output["stderr"]
         time.sleep(min(0.01, remaining(deadline)))
 
 
@@ -114,18 +137,21 @@ def kill_and_reap(proc, deadline):
             time.sleep(min(0.01, remaining(deadline)))
 
 
-def plan_with_fixture(request, deadline):
-    payload = json.dumps({"instructions": INSTRUCTIONS, **request}, ensure_ascii=False).encode("utf-8")
+def planner_input(request):
+    return json.dumps({
+        "instructions": INSTRUCTIONS, "question": request["question"], "today": request["today"],
+    }, ensure_ascii=False).encode("utf-8")
+
+
+def run_cli(launch, argv, payload, deadline, *, cwd, env, stderr_limit=MAX_OUTPUT):
     cutoff = deadline - CLEANUP_BUDGET
     remaining(cutoff)
-    with subprocess.Popen(
-        [sys.executable, "-I", str(ROOT / "fixture_sandbox.py"), "--output-schema", str(SCHEMA), "-"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        cwd="/tmp", env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"},
-        start_new_session=True, close_fds=True,
+    with launch(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=cwd, env=env, start_new_session=True, close_fds=True,
     ) as proc:
         try:
-            return exchange(proc, payload, cutoff)
+            return exchange(proc, payload, cutoff, stderr_limit)
         finally:
             try:
                 kill_and_reap(proc, deadline)
@@ -134,7 +160,61 @@ def plan_with_fixture(request, deadline):
                 os._exit(1)
 
 
+def plan_with_fixture(request, deadline):
+    stdout, _ = run_cli(
+        subprocess.Popen,
+        (sys.executable, "-I", str(ROOT / "fixture_sandbox.py"), "--output-schema", str(SCHEMA), "-"),
+        planner_input(request), deadline,
+        cwd="/tmp", env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LC_ALL": "C.UTF-8"},
+    )
+    return bounded_plan(stdout)
+
+
+class CodexPlanner:
+    def __init__(self, launch_isolated):
+        # Trusted runtime code must bind each launch to the approved filesystem,
+        # egress, credential and process-group restrictions before exec.
+        self.launch_isolated = launch_isolated
+
+    def run(self, argv, payload, deadline):
+        return run_cli(
+            self.launch_isolated, argv, payload, deadline,
+            cwd=CODEX_WORKDIR,
+            env={"HOME": CODEX_WORKDIR, "CODEX_HOME": CODEX_HOME, "PATH": "/nonexistent",
+                 "LC_ALL": "C.UTF-8"},
+            stderr_limit=MAX_CODEX_DIAGNOSTICS,
+        )
+
+    def check_ready(self, deadline):
+        stdout, _ = self.run((CODEX, "--version"), b"", deadline)
+        if stdout.strip() != b"codex-cli 0.178.0":
+            raise ValueError("Unverified Codex CLI version")
+        stdout, stderr = self.run((CODEX, *CODEX_AUTH, "login", "status"), b"", deadline)
+        if stdout.strip() or stderr.strip() != b"Logged in using ChatGPT":
+            raise ValueError("Dedicated ChatGPT login required")
+
+    def __call__(self, request, deadline):
+        stdout, _ = self.run(CODEX_EXEC, planner_input(request), deadline)
+        return bounded_plan(stdout)
+
+
+def configure_planner(mode, *, launch_isolated=None):
+    if mode == "fixture":
+        return plan_with_fixture, None
+    if mode == "codex":
+        if launch_isolated is None:
+            raise SystemExit("Codex planner requires an approved isolation runtime.")
+        planner = CodexPlanner(launch_isolated)
+        return planner, planner.check_ready
+    raise SystemExit("Invalid planner mode.")
+
+
 class PlannerServer(ThreadingHTTPServer):
+    check_planner = None
+
+    def plan(self, request, deadline):
+        return plan_with_fixture(request, deadline)
+
     def handle_error(self, *_):
         # Suppress request data and tracebacks.
         pass
@@ -176,6 +256,12 @@ class PlannerHandler(BaseHTTPRequestHandler):
             except (ValueError, RecursionError, TimeoutError):
                 self.reply(400)
                 return
+            if self.server.check_planner is not None:
+                try:
+                    self.server.check_planner(deadline)
+                except (OSError, ValueError, TimeoutError):
+                    self.reply(503)
+                    return
             try:
                 reserved = self.server.attempt_budget.reserve()
             except sqlite3.Error:
@@ -185,7 +271,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
                 self.reply(429)
                 return
             try:
-                plan = plan_with_fixture(payload, deadline)
+                plan = self.server.plan(payload, deadline)
             except TimeoutError:
                 self.reply(504)
             except (OSError, ValueError, RecursionError):
@@ -227,18 +313,19 @@ class PlannerHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    plan, check_planner = configure_planner(os.environ.get("PLANNER_MODE", "fixture"))
     if sys.platform != "linux" or os.getuid() == 0:
-        raise SystemExit("The fixture worker requires Linux and a non-root identity.")
+        raise SystemExit("The planner worker requires Linux and a non-root identity.")
     token = os.environ.get("PLANNER_TOKEN", "")
     if not token.isascii() or not token or any(char.isspace() for char in token):
-        raise SystemExit("Set the fixture worker token.")
+        raise SystemExit("Set the planner worker token.")
     deadline = float(os.environ.get("PLANNER_DEADLINE_SECONDS", MAX_DEADLINE))
     if not CLEANUP_BUDGET < deadline <= MAX_DEADLINE:
-        raise SystemExit("Invalid fixture deadline.")
+        raise SystemExit("Invalid planner deadline.")
     try:
         attempt_budget = AttemptBudget(STATE_PATH, int(os.environ.get("PLANNER_DAILY_ATTEMPT_LIMIT", "20")))
     except ValueError:
-        raise SystemExit("Invalid fixture attempt limit.") from None
+        raise SystemExit("Invalid planner attempt limit.") from None
     os.umask(0o077)
 
     libc = ctypes.CDLL(None)
@@ -251,6 +338,8 @@ def main():
         server.authorization = b"Bearer " + token.encode("ascii")
         server.deadline = deadline
         server.attempt_budget = attempt_budget
+        server.plan = plan
+        server.check_planner = check_planner
         server.serve_forever()
 
 
