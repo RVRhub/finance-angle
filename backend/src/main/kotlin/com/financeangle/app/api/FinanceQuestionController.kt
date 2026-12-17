@@ -31,6 +31,7 @@ internal class FinanceQuestionController(
 
     @PostMapping("/api/finance/ask", consumes = [MediaType.APPLICATION_JSON_VALUE])
     fun ask(request: HttpServletRequest): ResponseEntity<FinanceAnswer> {
+        val startedAt = System.nanoTime()
         val header = request.getHeaders(HttpHeaders.AUTHORIZATION).toList().singleOrNull()
         val token = header?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }?.substring(7)
         if (ownerDigest == null || token == null || !MessageDigest.isEqual(ownerDigest, digest(token))) {
@@ -48,7 +49,7 @@ internal class FinanceQuestionController(
         }
         val question = payload?.get("question")?.textValue() ?: invalidQuestion()
         if (payload.size() != 1 || question.isBlank() || question.length > 1000) invalidQuestion()
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.ask(question.trim()))
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.ask(question.trim(), startedAt))
     }
 
     @ExceptionHandler(FinanceQuestionError::class)

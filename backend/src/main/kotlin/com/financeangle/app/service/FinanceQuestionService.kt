@@ -29,38 +29,41 @@ internal class FinanceQuestionService(
     private val models: ObjectProvider<FinanceQuestionModel>,
     private val data: FinanceQuestionData,
     json: ObjectMapper,
-    @Value("\${finance-angle.finance-ask.model-timeout-ms:3000}") private val timeoutMs: Long
+    @Value("\${finance-angle.finance-ask.model-timeout-ms:30000}") private val timeoutMs: Long
 ) {
     private val modelReader = json.reader()
         .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
         .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
 
-    private val executor = ThreadPoolExecutor(0, 2, 30, TimeUnit.SECONDS, SynchronousQueue())
+    private val executor = ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, SynchronousQueue())
 
     @PreDestroy
     fun shutdown() {
         executor.shutdownNow()
     }
 
-    fun ask(question: String): FinanceAnswer {
+    fun ask(question: String, startedAt: Long): FinanceAnswer {
+        val deadline = startedAt + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceIn(1, 30_000))
         val today = LocalDate.now(FINANCE_ZONE)
-        return data.answer(parseRead(selectRead(question, today), today), today)
-    }
-
-    private fun selectRead(question: String, today: LocalDate): String {
         val model = models.getIfAvailable()
             ?: throw FinanceQuestionError(HttpStatus.SERVICE_UNAVAILABLE, "Financial question model is disabled.")
         val task = try {
-            executor.submit<String> { model.selectRead(question, today) }
+            executor.submit<FinanceAnswer> {
+                if (deadline - System.nanoTime() <= 0) timedOut()
+                val read = parseRead(model.selectRead(question, today), today)
+                if (Thread.currentThread().isInterrupted || deadline - System.nanoTime() <= 0) timedOut()
+                data.answer(read, today)
+            }
         } catch (_: RejectedExecutionException) {
             throw FinanceQuestionError(HttpStatus.SERVICE_UNAVAILABLE, "Financial question model is busy.")
         }
         try {
-            return task.get(timeoutMs.coerceAtMost(30_000), TimeUnit.MILLISECONDS)
+            return task.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
         } catch (_: TimeoutException) {
             task.cancel(true)
-            throw FinanceQuestionError(HttpStatus.GATEWAY_TIMEOUT, "Financial question model timed out.")
-        } catch (_: ExecutionException) {
+            timedOut()
+        } catch (error: ExecutionException) {
+            (error.cause as? FinanceQuestionError)?.let { throw it }
             throw FinanceQuestionError(HttpStatus.BAD_GATEWAY, "Financial question model failed.")
         } catch (_: InterruptedException) {
             task.cancel(true)
@@ -68,6 +71,9 @@ internal class FinanceQuestionService(
             throw FinanceQuestionError(HttpStatus.SERVICE_UNAVAILABLE, "Financial question request interrupted.")
         }
     }
+
+    private fun timedOut(): Nothing =
+        throw FinanceQuestionError(HttpStatus.GATEWAY_TIMEOUT, "Financial question model timed out.")
 
     private fun parseRead(raw: String, today: LocalDate): FinanceRead {
         if (raw.length > 512) invalidRead()
