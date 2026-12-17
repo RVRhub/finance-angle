@@ -1,6 +1,7 @@
 package com.financeangle.app.ai
 
 import com.financeangle.app.service.FinanceQuestionError
+import com.financeangle.app.service.financeQuestionTimedOut
 import jakarta.annotation.PreDestroy
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase
 import org.apache.hc.client5.http.config.ConnectionConfig
@@ -26,14 +27,15 @@ import org.springframework.http.HttpStatus
 import org.springframework.http.client.ClientHttpResponse
 import org.springframework.http.client.HttpComponentsClientHttpRequestFactory
 import org.springframework.retry.support.RetryTemplate
-import org.springframework.web.client.ResourceAccessException
 import org.springframework.web.client.ResponseErrorHandler
 import org.springframework.web.client.RestClient
+import org.springframework.web.client.RestClientException
 import java.math.BigDecimal
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.time.Duration
 import java.time.LocalDate
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -53,7 +55,12 @@ internal class SpringAiFinanceQuestionModel(
     baseUrl: String = "https://api.openai.com",
     private val requestTimeout: Duration = Duration.ofSeconds(20)
 ) : FinanceQuestionModel {
-    private val timer = ScheduledThreadPoolExecutor(1)
+    private class Exchange(val deadlineNanos: Long) {
+        var cancellation: ScheduledFuture<*>? = null
+    }
+
+    private val currentExchange = ThreadLocal<Exchange>()
+    private val timer = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
     private val http = HttpClients.custom()
         .setConnectionManager(
             PoolingHttpClientConnectionManagerBuilder.create()
@@ -74,9 +81,11 @@ internal class SpringAiFinanceQuestionModel(
         .build()
     private val requests = object : HttpComponentsClientHttpRequestFactory(http) {
         override fun postProcessHttpRequest(request: ClassicHttpRequest) {
-            check(!Thread.currentThread().isInterrupted)
+            val exchange = checkNotNull(currentExchange.get())
+            val remaining = exchange.deadlineNanos - System.nanoTime()
+            if (remaining <= 0 || Thread.currentThread().isInterrupted) financeQuestionTimedOut()
             val cancellable = request as HttpUriRequestBase
-            timer.schedule({ cancellable.cancel() }, requestTimeout.toMillis(), TimeUnit.MILLISECONDS)
+            exchange.cancellation = timer.schedule({ cancellable.cancel() }, remaining, TimeUnit.NANOSECONDS)
         }
     }
 
@@ -112,7 +121,7 @@ internal class SpringAiFinanceQuestionModel(
             .build()
     }
 
-    override fun selectRead(question: String, today: LocalDate): String {
+    override fun selectRead(question: String, today: LocalDate, deadlineNanos: Long): String {
         val chat = model
             ?: throw FinanceQuestionError(HttpStatus.SERVICE_UNAVAILABLE, "Financial question model is disabled.")
         val userInput = "Berlin calendar date: $today\nQuestion:\n$question"
@@ -123,21 +132,34 @@ internal class SpringAiFinanceQuestionModel(
         }
 
         val started = System.nanoTime()
+        if (deadlineNanos - started <= 0 || Thread.currentThread().isInterrupted) financeQuestionTimedOut()
         val attempt = usage.reserve(reservedUsd)
-        check(!Thread.currentThread().isInterrupted && System.nanoTime() - started < TimeUnit.SECONDS.toNanos(5))
         val dispatched = System.nanoTime()
+        val remaining = deadlineNanos - dispatched
+        if (remaining <= 0 || dispatched - started >= TimeUnit.SECONDS.toNanos(5) ||
+            Thread.currentThread().isInterrupted
+        ) {
+            // Dispatch has not started. Free admission while keeping the committed charge.
+            usage.release(attempt)
+            financeQuestionTimedOut()
+        }
+        val exchange = Exchange(dispatched + minOf(remaining, requestTimeout.toNanos()))
+        currentExchange.set(exchange)
         val response = try {
             chat.call(Prompt(listOf(SystemMessage(instructions), UserMessage(userInput))))
-        } catch (error: ResourceAccessException) {
-            if (System.nanoTime() - dispatched >= requestTimeout.toNanos() ||
-                error.contains(SocketTimeoutException::class.java)
-            ) {
-                throw FinanceQuestionError(HttpStatus.GATEWAY_TIMEOUT, "Financial question model timed out.")
+        } catch (error: RestClientException) {
+            if (exchange.deadlineNanos - System.nanoTime() <= 0 || error.contains(SocketTimeoutException::class.java)) {
+                financeQuestionTimedOut()
             }
             throw error
+        } finally {
+            exchange.cancellation?.cancel(false)
+            currentExchange.remove()
         }
         // On an ambiguous transport failure, retain the lease until it expires.
+        val expired = exchange.deadlineNanos - System.nanoTime() <= 0
         usage.release(attempt)
+        if (expired) financeQuestionTimedOut()
 
         val result = response.results.singleOrNull()
         if (result == null || result.metadata.finishReason != "STOP" || result.output.hasToolCalls() ||
