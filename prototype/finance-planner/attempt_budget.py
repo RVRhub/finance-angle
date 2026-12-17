@@ -1,7 +1,23 @@
 """Persistent attempt admission for an isolated planner (no question storage)."""
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+
+STATE_PATH = Path("/var/lib/finance-planner/attempts.db")
+SCHEMA = """
+    CREATE TABLE budget (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        day TEXT NOT NULL,
+        attempts INTEGER NOT NULL CHECK(attempts BETWEEN 0 AND 20)
+    ) STRICT
+"""
+
+
+def provision(path: Path):
+    """Seed the image's empty database so the worker can require an existing file."""
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(SCHEMA)
 
 
 class AttemptBudget:
@@ -10,28 +26,24 @@ class AttemptBudget:
             raise ValueError("invalid attempt limit")
         if not path.is_absolute():
             raise ValueError("absolute state path required")
-        self.path = path
+        self.uri = path.as_uri() + "?mode=rw"
         self.limit = limit
 
     def reserve(self) -> bool:
-        # The operator must provision a private persistent directory.
-        # Any storage error propagates; callers must fail closed.
-        with sqlite3.connect(self.path, timeout=0.25, isolation_level=None) as db:
-            try:
-                db.execute("PRAGMA synchronous=FULL")
-                db.execute("BEGIN IMMEDIATE")
-                db.execute("CREATE TABLE IF NOT EXISTS budget (id INTEGER PRIMARY KEY CHECK(id=1), day TEXT NOT NULL, attempts INTEGER NOT NULL CHECK(attempts BETWEEN 0 AND 20))")
-                day = datetime.now(timezone.utc).date().isoformat()
-                row = db.execute("SELECT day, attempts FROM budget WHERE id=1").fetchone()
-                if row and row[0] > day:
-                    db.rollback()
-                    return False
-                count = row[1] if row and row[0] == day else 0
-                if count >= self.limit:
-                    db.rollback()
-                    return False
-                db.execute("INSERT INTO budget VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET day=excluded.day, attempts=excluded.attempts", (day, count + 1))
-                db.commit()
-                return True
-            finally:
-                db.close()
+        with closing(sqlite3.connect(self.uri, uri=True, timeout=0.25, isolation_level=None)) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            day = datetime.now(timezone.utc).date().isoformat()
+            row = db.execute("SELECT day, attempts FROM budget WHERE id = 1").fetchone()
+            if row and row[0] > day:
+                return False
+            count = row[1] if row and row[0] == day else 0
+            if count >= self.limit:
+                return False
+            db.execute(
+                """INSERT INTO budget (id, day, attempts) VALUES (1, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET day = excluded.day, attempts = excluded.attempts""",
+                (day, count + 1),
+            )
+            db.commit()
+            return True

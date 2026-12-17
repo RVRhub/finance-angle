@@ -7,11 +7,14 @@ from pathlib import Path
 import re
 import selectors
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from datetime import date
+
+from attempt_budget import AttemptBudget, STATE_PATH
 
 ROOT = Path(__file__).resolve().parent
 SCHEMA = ROOT / "plan.schema.json"
@@ -174,6 +177,14 @@ class PlannerHandler(BaseHTTPRequestHandler):
                 self.reply(400)
                 return
             try:
+                reserved = self.server.attempt_budget.reserve()
+            except sqlite3.Error:
+                self.reply(503)
+                return
+            if not reserved:
+                self.reply(429)
+                return
+            try:
                 plan = plan_with_fixture(payload, deadline)
             except TimeoutError:
                 self.reply(504)
@@ -224,6 +235,11 @@ def main():
     deadline = float(os.environ.get("PLANNER_DEADLINE_SECONDS", MAX_DEADLINE))
     if not CLEANUP_BUDGET < deadline <= MAX_DEADLINE:
         raise SystemExit("Invalid fixture deadline.")
+    try:
+        attempt_budget = AttemptBudget(STATE_PATH, int(os.environ.get("PLANNER_DAILY_ATTEMPT_LIMIT", "20")))
+    except ValueError:
+        raise SystemExit("Invalid fixture attempt limit.") from None
+    os.umask(0o077)
 
     libc = ctypes.CDLL(None)
     # Linux PR_SET_DUMPABLE protects the worker's /proc credentials and file descriptors.
@@ -234,6 +250,7 @@ def main():
     with PlannerServer(("0.0.0.0", 8090), PlannerHandler) as server:
         server.authorization = b"Bearer " + token.encode("ascii")
         server.deadline = deadline
+        server.attempt_budget = attempt_budget
         server.serve_forever()
 
 
