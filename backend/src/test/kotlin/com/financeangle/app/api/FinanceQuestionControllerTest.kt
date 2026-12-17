@@ -1,9 +1,7 @@
 package com.financeangle.app.api
 
-import com.sun.net.httpserver.HttpServer
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.financeangle.app.ai.FinanceQuestionModel
-import com.financeangle.app.ai.PlannerWorkerModel
 import com.financeangle.app.service.FINANCE_ZONE
 import com.financeangle.app.service.FinanceQuestionData
 import com.financeangle.app.service.FinanceQuestionService
@@ -23,14 +21,11 @@ import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.*
 import org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup
-import java.net.InetSocketAddress
-import java.net.URI
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 
 @SpringBootTest(properties = [
     "spring.datasource.url=jdbc:h2:mem:finance_ask;DB_CLOSE_DELAY=-1;MODE=PostgreSQL",
@@ -227,42 +222,6 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         }
         mvc.perform(ask()).andExpect(status().isGatewayTimeout)
         assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue()
-    }
-
-    @Test
-    fun `should send only the question and Berlin date and validate worker output before using bookings`() {
-        val question = "Show spending"
-        val token = "synthetic-worker"
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        val reply = AtomicReference("""{"tool":"CURRENT_SUMMARY","month":null,"compareMonth":null}""")
-        server.createContext("/v1/plan") { exchange ->
-            val request = exchange.requestBody.use { json.readTree(it) }
-            val valid = exchange.requestMethod == "POST"
-                && exchange.requestHeaders["Authorization"] == listOf("Bearer $token")
-                && request == json.valueToTree(mapOf("question" to question, "today" to today.toString()))
-            val bytes = reply.get().toByteArray()
-            exchange.sendResponseHeaders(if (valid) 200 else 400, bytes.size.toLong())
-            exchange.responseBody.use { it.write(bytes) }
-        }
-        server.start()
-        val adapter = PlannerWorkerModel(json, URI("http://127.0.0.1:${server.address.port}/v1/plan"), token)
-        val beans = DefaultListableBeanFactory().apply { registerSingleton("worker", adapter) }
-        val workerService = FinanceQuestionService(beans.getBeanProvider(FinanceQuestionModel::class.java), data, json, 3000)
-        val client = standaloneSetup(FinanceQuestionController(workerService, json, "synthetic-owner")).build()
-        try {
-            book(today, "-13.72", "Food")
-            client.perform(ask()).andExpect(status().isOk)
-                .andExpect(jsonPath("$.periods[0].spending").value(13.72))
-            reply.set("""{"tool":"CURRENT_SUMMARY","answer":"123456"}""")
-            client.perform(ask()).andExpect(status().isBadGateway)
-            reply.set("x".repeat(513))
-            client.perform(ask()).andExpect(status().isBadGateway)
-            server.stop(0)
-            client.perform(ask()).andExpect(status().isBadGateway)
-        } finally {
-            server.stop(0)
-            workerService.shutdown()
-        }
     }
 
     private fun ask(body: String = """{"question":"Show spending"}""", token: String? = "synthetic-owner") =

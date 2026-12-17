@@ -24,6 +24,8 @@ server:
 logging:
   level:
     org.springframework: INFO
+    org.springframework.ai.openai: OFF
+    org.apache.hc.client5.http: OFF
     com.financeangle: DEBUG
 
 finance-angle:
@@ -32,7 +34,6 @@ finance-angle:
     recommendation-temperature: 0.2
   finance-ask:
     owner-token: ${FINANCE_ASK_OWNER_TOKEN:}
-    model-timeout-ms: ${FINANCE_ASK_MODEL_TIMEOUT_MS:3000}
-    worker-prototype-enabled: ${FINANCE_ASK_MODEL_ENABLED:false}
-    worker-url: ${FINANCE_ASK_PLANNER_URL:http://finance-planner:8090/v1/plan}
-    worker-token: ${FINANCE_ASK_PLANNER_TOKEN:}
+    model-timeout-ms: ${FINANCE_ASK_MODEL_TIMEOUT_MS:30000}
+    model-enabled: ${FINANCE_ASK_MODEL_ENABLED:false}
+    openai-api-key: ${FINANCE_ASK_OPENAI_API_KEY:}

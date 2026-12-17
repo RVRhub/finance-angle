@@ -23,6 +23,7 @@ This guide outlines how automated agents should interact with the Finance Angle 
 - Aggregate spending via `GET /api/transactions/summary` across weekly, monthly, quarterly, and yearly ranges.
 - Provide category-level breakdowns with trend notes and highlight budget adherence or overruns.
 - Suggest planned expenses and alert when savings deposits are overdue.
+- `POST /api/finance/ask` answers owner questions using the existing EUR finance reports when the planner is enabled. Submit each question once. See the [finance question planner](finance-question-planner.md) for admission limits and provider inputs.
 
 ## Data Contracts
 - Transactions: amount, currency, occurredAt, merchant, category, tags, notes, optional `receiptExternalId`.
