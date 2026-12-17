@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.financeangle.app.ai.FinanceQuestionModel
 import com.financeangle.app.service.FINANCE_ZONE
 import com.financeangle.app.service.FinanceQuestionData
+import com.financeangle.app.service.FinanceQuestionError
 import com.financeangle.app.service.FinanceQuestionService
 import com.financeangle.app.service.bookingBoundary
 import org.assertj.core.api.Assertions.assertThat
@@ -15,6 +16,7 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.context.annotation.Bean
+import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType.APPLICATION_JSON
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.test.web.servlet.MockMvc
@@ -194,6 +196,21 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM transactions", Int::class.java)).isEqualTo(1)
         model.reply = { _, _ -> """{"tool":"UNSUPPORTED"}""" }
         mvc.perform(ask(hostileQuestion)).andExpect(status().isUnprocessableEntity)
+    }
+
+    @Test
+    fun `should accept consecutive questions after the preceding response completes`() {
+        model.reply = { _, _ -> """{"tool":"UNSUPPORTED"}""" }
+        val responses = List(200) {
+            try {
+                service.ask("Show spending", System.nanoTime())
+                HttpStatus.OK
+            } catch (error: FinanceQuestionError) {
+                error.status
+            }
+        }
+        assertThat(responses.toSet()).containsExactly(HttpStatus.UNPROCESSABLE_ENTITY)
+        assertThat(model.calls.get()).isEqualTo(200)
     }
 
     @Test
