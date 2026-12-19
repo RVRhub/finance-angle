@@ -37,3 +37,6 @@ finance-angle:
     model-timeout-ms: ${FINANCE_ASK_MODEL_TIMEOUT_MS:30000}
     model-enabled: ${FINANCE_ASK_MODEL_ENABLED:false}
     openai-api-key: ${FINANCE_ASK_OPENAI_API_KEY:}
+  budget:
+    telegram-token: ${FINANCE_BUDGET_TELEGRAM_TOKEN:}
+    owner-chat: ${FINANCE_BUDGET_OWNER_CHAT:}

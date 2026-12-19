@@ -1,5 +1,6 @@
 package com.financeangle.app.service.imports
 
+import com.financeangle.app.service.BudgetService
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
@@ -9,7 +10,7 @@ import org.springframework.jdbc.core.JdbcTemplate
 class FinanzguruImportServiceTest {
 
     private val jdbc = mock(JdbcTemplate::class.java)
-    private val service = FinanzguruImportService(jdbc)
+    private val service = FinanzguruImportService(jdbc, mock(BudgetService::class.java))
     private val header = "Buchungstag;Referenzkonto;Betrag;Waehrung;Buchungs-ID"
 
     @Test

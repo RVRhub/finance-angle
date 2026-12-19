@@ -2,17 +2,19 @@ package com.financeangle.app.service.imports
 
 import com.financeangle.app.domain.TransactionCategory
 import com.financeangle.app.domain.TransactionSourceType
+import com.financeangle.app.service.BudgetService
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
 import java.time.ZoneOffset
 
 internal data class FinanzguruImportResult(val imported: Int, val skipped: Int)
 
 @Service
-internal class FinanzguruImportService(private val jdbc: JdbcTemplate) {
+internal class FinanzguruImportService(private val jdbc: JdbcTemplate, private val budgets: BudgetService) {
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     fun importCsv(csv: String, delimiter: String, decimalComma: Boolean): FinanzguruImportResult {
         require(delimiter == ";" || delimiter == ",") { "Delimiter must be a semicolon or comma" }
         val bookings = FinanzguruCsvParser(decimalComma, delimiter.single()).parse(csv)
@@ -38,6 +40,7 @@ internal class FinanzguruImportService(private val jdbc: JdbcTemplate) {
         // Lock booking keys in the same order when two uploads overlap.
         val imported = bookings.sortedWith(compareBy({ it.account }, { it.bookingId }))
             .sumOf { saveBooking(it) }
+        budgets.evaluateAfterImport()
         return FinanzguruImportResult(imported = imported, skipped = bookings.size - imported)
     }
 
