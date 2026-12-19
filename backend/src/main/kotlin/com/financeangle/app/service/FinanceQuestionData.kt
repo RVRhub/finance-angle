@@ -53,29 +53,34 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
     fun compare(comparison: ComparisonRequest.Windows, today: LocalDate): FinanceAnswer {
         val latest = latestBookingBefore(today.plusDays(1))
         val cutoff = if (comparison.inProgress(today) && latest == today) latestBookingBefore(today) else latest
-        val periods = comparison.resolve(today, cutoff).map { totals(it, showCategories = false) }
+        val windows = comparison.resolve(today, cutoff)
+        val periods = windows.map { totals(it, showCategories = false) }.ifEmpty {
+            // Report completed observations even when there is no shared elapsed window.
+            listOf(comparison.first, comparison.second)
+                .filter { it.through < today }
+                .map { totals(it, showCategories = false) }
+                .filter { it.firstBooking != null }
+        }
         val stale = latest?.isStaleOn(today)
         val answer = buildString {
-            if (periods.isEmpty()) {
-                append("No elapsed comparison window with imported bookings for ")
+            if (windows.isEmpty()) {
+                append("No elapsed comparison window is available for ")
                 append("${describeWindow(comparison.first)} and ${describeWindow(comparison.second)}. ")
+            }
+            periods.forEach { append(describeSpending(it)).append(' ') }
+            val first = periods.getOrNull(0)?.spending
+            val second = periods.getOrNull(1)?.spending
+            if (first == null || second == null) {
+                append("Recorded spending difference unavailable for these windows. ")
             } else {
-                append(periods.joinToString(" ", transform = ::describeSpending))
-                val first = periods[0].spending
-                val second = periods[1].spending
-                append(" ")
-                if (first == null || second == null) {
-                    append("Recorded spending difference unavailable for these windows. ")
-                } else {
-                    val difference = first.subtract(second)
-                    append(
-                        when (difference.signum()) {
-                            1 -> "${euro(difference)} more recorded spending in the first window. "
-                            -1 -> "${euro(difference.abs())} less recorded spending in the first window. "
-                            else -> "Recorded spending was equal in both windows. "
-                        }
-                    )
-                }
+                val difference = first.subtract(second)
+                append(
+                    when (difference.signum()) {
+                        1 -> "${euro(difference)} more recorded spending in the first window. "
+                        -1 -> "${euro(difference.abs())} less recorded spending in the first window. "
+                        else -> "Recorded spending was equal in both windows. "
+                    }
+                )
             }
             if (latest != null) append("Latest imported booking: $latest. ")
             if (stale == true) append("Latest imported booking is stale. ")

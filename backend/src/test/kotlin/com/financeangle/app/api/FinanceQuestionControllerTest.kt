@@ -324,8 +324,26 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         assertThat(result.periods[1].spending).isEqualByComparingTo("20")
 
         val monday = compare("Compare this week with last week", "2026-03-29T22:15:00Z")
-        assertThat(monday.periods).isEmpty()
+        assertThat(monday.periods.map { it.period }).containsExactly(period("2026-03-23", "2026-03-29"))
         assertThat(monday.answer).contains("2026-03-30 through 2026-04-05", "No elapsed comparison window")
+    }
+
+    @Test
+    fun `should report historical spending when the current window has no bookings`() {
+        val bookingDate = LocalDate.parse("2026-10-30")
+        book(bookingDate, "-80")
+
+        val result = compare("Compare this month to last month", "2026-11-09T14:00:00Z")
+        val historical = result.periods.single()
+        assertThat(historical.period).isEqualTo(period("2026-10-01", "2026-10-31"))
+        assertThat(historical.spending).isEqualByComparingTo("80")
+        assertThat(historical.firstBooking).isEqualTo(bookingDate)
+        assertThat(historical.lastBooking).isEqualTo(bookingDate)
+        assertThat(result.answer).contains(
+            "2026-11-01 through 2026-11-30", "Recorded spending: €80.00.",
+            "Imported bookings span 2026-10-30 to 2026-10-30.", "Recorded spending difference unavailable",
+            "Import completeness is unknown."
+        ).doesNotContain("more recorded spending", "less recorded spending", "spending was equal")
     }
 
     @Test
@@ -422,16 +440,35 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
     }
 
     @Test
+    fun `should ask for years locally when named months are ambiguous`() {
+        listOf(
+            "Compare October to September",
+            "Compare Oct 2026 with Sep",
+            "Did I spend more in October than in September?"
+        ).forEach { question ->
+            val result = compare(question, "2026-11-09T14:00:00Z")
+            assertThat(result.periods).describedAs(question).isEmpty()
+            assertThat(result.answer).describedAs(question).contains("Specify the year for each named month")
+        }
+    }
+
+    @Test
     fun `should leave category questions outside the local grammar on the V1 model path`() {
-        val question = "Compare spending on groceries this month to last month"
+        val questions = listOf(
+            "Compare spending on groceries this month to last month",
+            "Compare this month to last month for groceries"
+        )
+        val received = mutableListOf<String>()
         model.reply = { input, _ ->
-            check(input == question)
+            received.add(input)
             """{"tool":"COMPARE_PERIODS"}"""
         }
 
-        val result = service.ask(question, System.nanoTime())
-        assertThat(result.periods).hasSize(2)
-        assertThat(model.calls.get()).isEqualTo(1)
+        questions.forEach { question ->
+            val result = service.ask(question, System.nanoTime())
+            assertThat(result.periods).describedAs(question).hasSize(2)
+        }
+        assertThat(received).containsExactlyElementsOf(questions)
     }
 
     private fun compare(question: String, instant: String = "2026-06-18T12:00:00Z"): FinanceAnswer {
