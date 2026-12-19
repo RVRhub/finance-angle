@@ -10,6 +10,7 @@ import org.springframework.beans.factory.ObjectProvider
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
+import java.time.Clock
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeParseException
@@ -50,11 +51,16 @@ internal class FinanceQuestionService(
         executor.shutdownNow()
     }
 
-    fun ask(question: String, startedAt: Long): FinanceAnswer {
+    fun ask(question: String, startedAt: Long, clock: Clock = Clock.systemUTC()): FinanceAnswer {
         val deadline = startedAt + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceIn(1, 30_000))
-        val today = LocalDate.now(FINANCE_ZONE)
-        val model = models.getIfAvailable()
-            ?: throw FinanceQuestionError(HttpStatus.SERVICE_UNAVAILABLE, "Financial question model is disabled.")
+        val today = LocalDate.now(clock.withZone(FINANCE_ZONE))
+        val comparison = ComparisonRequest.parse(question, today)
+        val model = if (comparison == null) {
+            models.getIfAvailable()
+                ?: throw FinanceQuestionError(HttpStatus.SERVICE_UNAVAILABLE, "Financial question model is disabled.")
+        } else {
+            null
+        }
         if (deadline - System.nanoTime() <= 0) financeQuestionTimedOut()
         if (!active.compareAndSet(false, true)) {
             throw FinanceQuestionError(HttpStatus.SERVICE_UNAVAILABLE, "Financial question model is busy.")
@@ -62,9 +68,20 @@ internal class FinanceQuestionService(
         val finished = CountDownLatch(1)
         val task = FutureTask(Callable {
             if (deadline - System.nanoTime() <= 0) financeQuestionTimedOut()
-            val read = parseRead(model.selectRead(question, today, deadline), today)
-            if (Thread.currentThread().isInterrupted || deadline - System.nanoTime() <= 0) financeQuestionTimedOut()
-            data.answer(read, today)
+            when (comparison) {
+                is ComparisonRequest.Windows -> data.compare(comparison, today)
+                ComparisonRequest.Clarify -> FinanceAnswer(
+                    "Specify two weekly, monthly or dated spending windows. " +
+                        "For example, compare this week with last week, or compare 2026-10-05..2026-10-11 " +
+                        "with 2026-10-12..2026-10-18.",
+                    "EUR", null, null, emptyList()
+                )
+                null -> {
+                    val read = parseRead(checkNotNull(model).selectRead(question, today, deadline), today)
+                    if (Thread.currentThread().isInterrupted || deadline - System.nanoTime() <= 0) financeQuestionTimedOut()
+                    data.answer(read, today)
+                }
+            }
         })
         try {
             executor.execute {
@@ -90,7 +107,8 @@ internal class FinanceQuestionService(
             return task.get()
         } catch (error: ExecutionException) {
             (error.cause as? FinanceQuestionError)?.let { throw it }
-            throw FinanceQuestionError(HttpStatus.BAD_GATEWAY, "Financial question model failed.")
+            val message = if (comparison == null) "Financial question model failed." else "Financial comparison failed."
+            throw FinanceQuestionError(HttpStatus.BAD_GATEWAY, message)
         } catch (_: InterruptedException) {
             task.cancel(true)
             Thread.currentThread().interrupt()
