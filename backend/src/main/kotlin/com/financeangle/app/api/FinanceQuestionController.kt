@@ -3,6 +3,7 @@ package com.financeangle.app.api
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.financeangle.app.service.BudgetService
 import com.financeangle.app.service.FinanceAnswer
 import com.financeangle.app.service.FinanceQuestionError
 import com.financeangle.app.service.FinanceQuestionService
@@ -21,6 +22,7 @@ import java.security.MessageDigest
 @RestController
 internal class FinanceQuestionController(
     private val service: FinanceQuestionService,
+    private val budgets: BudgetService,
     json: ObjectMapper,
     @Value("\${finance-angle.finance-ask.owner-token:}") ownerToken: String
 ) {
@@ -49,7 +51,9 @@ internal class FinanceQuestionController(
         }
         val question = payload?.get("question")?.textValue() ?: invalidQuestion()
         if (payload.size() != 1 || question.isBlank() || question.length > 1000) invalidQuestion()
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.ask(question.trim(), startedAt))
+        val trimmed = question.trim()
+        val answer = if (BudgetService.handles(trimmed)) budgets.answer(trimmed) else service.ask(trimmed, startedAt)
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(answer)
     }
 
     @ExceptionHandler(FinanceQuestionError::class)

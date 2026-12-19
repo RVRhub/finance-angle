@@ -13,6 +13,7 @@ import java.time.format.DateTimeFormatter
 internal val FINANCE_ZONE: ZoneId = ZoneId.of("Europe/Berlin")
 internal const val FINANZGURU_SOURCE = "source_type = 'FINANZGURU'"
 internal const val EXTERNAL_BOOKING = "finanzguru_internal_transfer IS NOT TRUE"
+internal const val ELIGIBLE_SPENDING = "amount < 0 AND $EXTERNAL_BOOKING"
 internal const val SPENDING_CATEGORY = "COALESCE(NULLIF(BTRIM(finanzguru_category), ''), 'Uncategorized')"
 
 internal fun LocalDate.bookingBoundary() = atStartOfDay().atOffset(ZoneOffset.UTC)
@@ -57,8 +58,7 @@ internal class MoneySummaryService(private val jdbc: NamedParameterJdbcTemplate)
                 SELECT $SPENDING_CATEGORY AS name,
                        SUM(-amount) AS spending
                 FROM bookings
-                WHERE occurred_at >= :monthStart AND amount < 0
-                    AND $EXTERNAL_BOOKING
+                WHERE occurred_at >= :monthStart AND $ELIGIBLE_SPENDING
                 GROUP BY 1
             ), top_categories AS (
                 SELECT name, spending, SUM(spending) OVER () AS total

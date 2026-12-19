@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.financeangle.app.ai.FinanceQuestionModel
 import com.financeangle.app.ai.FinanceQuestionUsage
 import com.financeangle.app.service.BookingPeriod
+import com.financeangle.app.service.BudgetService
 import com.financeangle.app.service.FINANCE_ZONE
 import com.financeangle.app.service.FinanceAnswer
 import com.financeangle.app.service.FinanceQuestionData
@@ -22,9 +23,11 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.context.annotation.Bean
+import org.springframework.core.io.ClassPathResource
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType.APPLICATION_JSON
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
@@ -52,6 +55,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
     private val model: SyntheticModel,
     private val service: FinanceQuestionService,
     private val data: FinanceQuestionData,
+    private val budgets: BudgetService,
     private val json: ObjectMapper
 ) {
     @MockitoSpyBean
@@ -69,6 +73,41 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         jdbc.update("DELETE FROM transactions")
         model.reply = { _, _ -> """{"tool":"CURRENT_SUMMARY"}""" }
         model.calls.set(0)
+    }
+
+    @Test
+    fun `should require the owner and explicit confirmation to set a budget without a model`() {
+        ResourceDatabasePopulator(ClassPathResource("db/migration/V4__spending_limits.sql"))
+            .execute(checkNotNull(jdbc.dataSource))
+        val confirm = """{"question":"budget confirm week 100.25"}"""
+        mvc.perform(ask(confirm, token = "incorrect")).andExpect(status().isUnauthorized)
+        mvc.perform(ask(confirm, token = null)).andExpect(status().isUnauthorized)
+
+        mvc.perform(ask("""{"question":"budget week 100.25"}"""))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.answer").value(containsString("/finance budget confirm week 100.25")))
+        mvc.perform(ask("""{"question":"budget"}"""))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.answer").value(containsString("Limit: not configured")))
+            .andExpect(jsonPath("$.answer").value(containsString("Recorded spending: unavailable")))
+        mvc.perform(ask("""{"question":"budget confirm week 100.255"}"""))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.answer").value(containsString("up to two decimal places")))
+        assertThat(jdbc.queryForObject("SELECT COUNT(amount_eur) FROM spending_limit", Int::class.java)).isZero()
+
+        mvc.perform(ask(confirm))
+            .andExpect(status().isOk)
+            .andExpect(header().string("Cache-Control", "no-store"))
+            .andExpect(jsonPath("$.answer").value("Weekly limit set to €100.25."))
+        book(today, "-42.21")
+        mvc.perform(ask("""{"question":"budget"}"""))
+            .andExpect(status().isOk)
+            .andExpect(jsonPath("$.dataThrough").value(today.toString()))
+            .andExpect(jsonPath("$.answer").value(containsString("Recorded spending: €42.21")))
+            .andExpect(jsonPath("$.answer").value(containsString("Remaining allowance: €58.04")))
+            .andExpect(jsonPath("$.answer").value(containsString("Import completeness is unknown")))
+        assertThat(model.calls.get()).isZero()
+        verifyNoInteractions(usage)
     }
 
     @Test
@@ -170,7 +209,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         mvc.perform(ask(token = "incorrect")).andExpect(status().isUnauthorized)
         mvc.perform(ask().header("Authorization", "Bearer synthetic-owner")).andExpect(status().isUnauthorized)
 
-        standaloneSetup(FinanceQuestionController(service, json, "")).build()
+        standaloneSetup(FinanceQuestionController(service, budgets, json, "")).build()
             .perform(ask()).andExpect(status().isUnauthorized)
         assertThat(model.calls.get()).isZero()
     }
@@ -236,7 +275,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         val provider = DefaultListableBeanFactory().apply { registerSingleton("synthetic", model) }
             .getBeanProvider(FinanceQuestionModel::class.java)
         val boundedService = FinanceQuestionService(provider, data, json, 1_000)
-        val boundedMvc = standaloneSetup(FinanceQuestionController(boundedService, json, "synthetic-owner")).build()
+        val boundedMvc = standaloneSetup(FinanceQuestionController(boundedService, budgets, json, "synthetic-owner")).build()
         model.reply = { _, _ ->
             entered.countDown()
             try {
@@ -267,7 +306,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         val absentModel = DefaultListableBeanFactory().getBeanProvider(FinanceQuestionModel::class.java)
         val disabled = FinanceQuestionService(absentModel, data, json, 500)
         try {
-            standaloneSetup(FinanceQuestionController(disabled, json, "synthetic-owner")).build()
+            standaloneSetup(FinanceQuestionController(disabled, budgets, json, "synthetic-owner")).build()
                 .perform(ask()).andExpect(status().isServiceUnavailable)
         } finally {
             disabled.shutdown()
@@ -656,7 +695,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
     fun `should answer and clarify local forecast requests with inference disabled and require owner authorization`() {
         val provider = DefaultListableBeanFactory().getBeanProvider(FinanceQuestionModel::class.java)
         val disabled = FinanceQuestionService(provider, data, json, 500)
-        val localMvc = standaloneSetup(FinanceQuestionController(disabled, json, "synthetic-owner")).build()
+        val localMvc = standaloneSetup(FinanceQuestionController(disabled, budgets, json, "synthetic-owner")).build()
         val forecast = """{"question":"Forecast spending for this month"}"""
         try {
             localMvc.perform(ask(forecast, token = "incorrect")).andExpect(status().isUnauthorized)

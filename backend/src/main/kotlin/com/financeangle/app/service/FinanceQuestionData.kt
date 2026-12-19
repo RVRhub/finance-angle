@@ -260,7 +260,7 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
                CAST(MAX(occurred_at) AT TIME ZONE 'UTC' AS date) AS last_booking,
                COUNT(CASE WHEN $EXTERNAL_BOOKING THEN 1 END) AS external_bookings,
                COALESCE(SUM(CASE WHEN amount > 0 AND $EXTERNAL_BOOKING THEN amount END), 0) AS income,
-               COALESCE(SUM(CASE WHEN $spendingDebit THEN -amount END), 0) AS spending
+               COALESCE(SUM(CASE WHEN $ELIGIBLE_SPENDING THEN -amount END), 0) AS spending
         FROM transactions
         WHERE $withinPeriod
         """.trimIndent(),
@@ -291,11 +291,11 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
                 SELECT category_name, SUM(contribution) AS delta
                 FROM (
                     SELECT $SPENDING_CATEGORY AS category_name, -amount AS contribution
-                    FROM transactions WHERE $withinPeriod AND $spendingDebit
+                    FROM transactions WHERE $withinPeriod AND $ELIGIBLE_SPENDING
                     UNION ALL
                     SELECT $SPENDING_CATEGORY AS category_name, amount AS contribution
                     FROM transactions WHERE $eurBookings AND occurred_at >= :start2 AND occurred_at < :end2
-                        AND $spendingDebit
+                        AND $ELIGIBLE_SPENDING
                 ) AS contributions
                 GROUP BY category_name
             ) AS deltas
@@ -315,7 +315,7 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
         FROM (
             SELECT $SPENDING_CATEGORY AS category_name, SUM(-amount) AS spending
             FROM transactions
-            WHERE $withinPeriod AND $spendingDebit
+            WHERE $withinPeriod AND $ELIGIBLE_SPENDING
             GROUP BY $SPENDING_CATEGORY
         ) AS categories
         ORDER BY spending DESC, category_name ASC
@@ -326,7 +326,6 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
 
     private companion object {
         const val eurBookings = "$FINANZGURU_SOURCE AND finanzguru_currency = 'EUR'"
-        const val spendingDebit = "amount < 0 AND $EXTERNAL_BOOKING"
         const val withinPeriod = "$eurBookings AND occurred_at >= :start AND occurred_at < :end"
     }
 }

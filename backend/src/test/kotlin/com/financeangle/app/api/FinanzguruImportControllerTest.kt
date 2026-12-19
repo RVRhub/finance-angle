@@ -1,5 +1,6 @@
 package com.financeangle.app.api
 
+import com.financeangle.app.service.BudgetService
 import com.financeangle.app.service.imports.FinanzguruImportService
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
@@ -14,7 +15,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetu
 class FinanzguruImportControllerTest {
 
     private val jdbc = mock(JdbcTemplate::class.java)
-    private val mvc = standaloneSetup(FinanzguruImportController(FinanzguruImportService(jdbc))).build()
+    private val mvc = standaloneSetup(FinanzguruImportController(FinanzguruImportService(jdbc, mock(BudgetService::class.java)))).build()
 
     @Test
     fun `should explain when a file is not UTF-8`() {
