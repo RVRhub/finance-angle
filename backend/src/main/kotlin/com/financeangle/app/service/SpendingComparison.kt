@@ -12,6 +12,11 @@ import java.util.Locale
 internal val BookingPeriod.days: Long
     get() = DAYS.between(from, through) + 1
 
+private val whitespace = Regex("\\s+")
+
+internal fun String.normalizedQuestion(): String =
+    trim().trimEnd('?', '.').lowercase(Locale.ROOT).replace(whitespace, " ")
+
 internal sealed interface ComparisonRequest {
     data object Clarify : ComparisonRequest
     data object ClarifyYears : ComparisonRequest
@@ -69,12 +74,17 @@ internal sealed interface ComparisonRequest {
                 "compare (?:(?:my )?spending (?:(?:for|in) )?)?$periodStart|" +
                 "$spendingQuestion(?:$| (?:in )?$periodStart))"
         )
-        private val whitespace = Regex("\\s+")
+        private val observation = Regex("what drove spending (?:higher|lower|up|down) (?:in )?this (week|month)")
+        private val observationStart = Regex("^what drove spending (?:higher|lower|up|down)\\b")
 
         fun parse(input: String, today: LocalDate): ComparisonRequest? {
-            val text = input.trim().trimEnd('?', '.').lowercase(Locale.ROOT).replace(whitespace, " ")
+            val normalized = input.normalizedQuestion()
+            val text = observation.matchEntire(normalized)?.let { match ->
+                val unit = match.groupValues[1]
+                "compare this $unit to last $unit"
+            } ?: normalized
             val match = command.matchEntire(text) ?: question.matchEntire(text)
-                ?: return Clarify.takeIf { comparisonStart.containsMatchIn(text) }
+                ?: return Clarify.takeIf { comparisonStart.containsMatchIn(text) || observationStart.containsMatchIn(text) }
             if (match.groups["filter"] != null) return null
             val firstText = checkNotNull(match.groups["first"]).value
             val secondText = checkNotNull(match.groups["second"]).value

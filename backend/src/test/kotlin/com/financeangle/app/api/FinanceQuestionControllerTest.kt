@@ -2,6 +2,7 @@ package com.financeangle.app.api
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.financeangle.app.ai.FinanceQuestionModel
+import com.financeangle.app.ai.FinanceQuestionUsage
 import com.financeangle.app.service.BookingPeriod
 import com.financeangle.app.service.FINANCE_ZONE
 import com.financeangle.app.service.FinanceAnswer
@@ -10,8 +11,11 @@ import com.financeangle.app.service.FinanceQuestionError
 import com.financeangle.app.service.FinanceQuestionService
 import com.financeangle.app.service.bookingBoundary
 import org.assertj.core.api.Assertions.assertThat
+import org.hamcrest.Matchers.containsString
+import org.hamcrest.Matchers.startsWith
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.mockito.Mockito.verifyNoInteractions
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.support.DefaultListableBeanFactory
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc
@@ -21,6 +25,7 @@ import org.springframework.context.annotation.Bean
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType.APPLICATION_JSON
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.*
@@ -49,6 +54,9 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
     private val data: FinanceQuestionData,
     private val json: ObjectMapper
 ) {
+    @MockitoSpyBean
+    private lateinit var usage: FinanceQuestionUsage
+
     private val today get() = LocalDate.now(FINANCE_ZONE)
 
     @BeforeEach
@@ -343,7 +351,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
             "2026-11-01 through 2026-11-30", "Recorded spending: €80.00.",
             "Imported bookings span 2026-10-30 to 2026-10-30.", "Recorded spending difference unavailable",
             "Import completeness is unknown."
-        ).doesNotContain("more recorded spending", "less recorded spending", "spending was equal")
+        ).doesNotContain("more recorded spending", "less recorded spending", "spending was equal", "Largest category contributor")
     }
 
     @Test
@@ -413,7 +421,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         assertThat(result.answer).contains(
             "No eligible debits recorded.", "No imported bookings in this window.",
             "Recorded spending difference unavailable", "Import completeness is unknown."
-        ).doesNotContain("more recorded spending", "less recorded spending", "spending was equal")
+        ).doesNotContain("more recorded spending", "less recorded spending", "spending was equal", "Largest category contributor")
     }
 
     @Test
@@ -469,6 +477,166 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
             assertThat(result.periods).describedAs(question).hasSize(2)
         }
         assertThat(received).containsExactlyElementsOf(questions)
+    }
+
+    @Test
+    fun `should reproduce the approved forecast and compare it with last month's whole recorded total`() {
+        book(LocalDate.parse("2026-06-12"), "-420")
+        for ((month, remainder) in listOf("03" to "-230", "04" to "-300", "05" to "-370")) {
+            book(LocalDate.parse("2026-$month-12"), "-400")
+            book(LocalDate.parse("2026-$month-13"), remainder)
+        }
+        // Berlin is already on June 13. June 13 itself and all later bookings are excluded.
+        book(LocalDate.parse("2026-06-13"), "-900")
+        book(LocalDate.parse("2026-06-14"), "-800")
+        book(LocalDate.parse("2026-06-12"), "-700", currency = "CHF")
+        book(LocalDate.parse("2026-06-12"), "-600", source = "MANUAL")
+
+        val result = compare("Will I spend more this month than last month?", "2026-06-12T22:15:00Z")
+        assertThat(result.dataThrough).isEqualTo(LocalDate.parse("2026-06-12"))
+        assertThat(result.stale).isFalse()
+        assertThat(result.periods.map { it.period }).containsExactly(
+            period("2026-06-01", "2026-06-12"), period("2026-05-01", "2026-05-31")
+        )
+        assertThat(result.periods[0].spending).isEqualByComparingTo("420")
+        assertThat(result.periods[1].spending).isEqualByComparingTo("770")
+        assertThat(result.answer).contains(
+            "2026-06-01 through 2026-06-30 (30 days) (EUR)", "Observation cutoff: 2026-06-12",
+            "Projected recorded spending: €720.00", "Illustrative scenarios: €650.00–€790.00",
+            "Recorded spending: €770.00", "span both a decrease and an increase",
+            "Month lengths differ", "Import completeness is unknown", "assumes comparable import scope",
+            "future commitments"
+        ).doesNotContain("confidence", "accuracy", "private synthetic memo", "54321", "median projection is")
+        verifyNoInteractions(usage)
+    }
+
+    @Test
+    fun `should require three active historical prefixes and remainders and calculate exactly with credits and zero`() {
+        book(LocalDate.parse("2026-06-07"), "50.10")
+        book(LocalDate.parse("2026-06-08"), "-500", currency = "CHF")
+        book(LocalDate.parse("2026-06-09"), "-500", source = "MANUAL")
+        for (month in listOf("03", "04", "05")) {
+            book(LocalDate.parse("2026-$month-07"), "0")
+        }
+        book(LocalDate.parse("2026-03-08"), "-0.10")
+        book(LocalDate.parse("2026-03-09"), "-0.20")
+        book(LocalDate.parse("2026-03-10"), "0.29")
+        book(LocalDate.parse("2026-04-08"), "-0.02", transfer = null)
+        book(LocalDate.parse("2026-05-08"), "-1.00", transfer = true)
+        val question = "Forecast spending for this month"
+        val instant = "2026-06-10T12:00:00Z"
+        val incomplete = compare(question, instant)
+        assertThat(incomplete.answer).contains("no non-transfer bookings in its remainder", "No eligible debits recorded.")
+            .doesNotContain("Projected recorded spending", "Illustrative scenarios")
+
+        book(LocalDate.parse("2026-05-08"), "0")
+        val current = compare(question, instant)
+        assertThat(current.stale).isFalse()
+        assertThat(current.dataThrough).isEqualTo(LocalDate.parse("2026-06-07"))
+        assertThat(current.periods.single().spending).isEqualByComparingTo("0")
+        assertThat(current.answer).contains("Projected recorded spending: €0.02", "Illustrative scenarios: €0.00–€0.30")
+
+        val atMinimum = compare("Will I spend more this month than last month?", instant)
+        assertThat(atMinimum.answer).contains("median projection is €0.02 above last month's recorded spending",
+            "One end of the illustrative range matches last month's recorded spending")
+            .doesNotContain("span both")
+        book(LocalDate.parse("2026-05-01"), "-1")
+        val below = compare("Will I spend more this month than last month?", instant)
+        assertThat(below.answer).contains("median projection is €0.98 below last month's recorded spending")
+
+        jdbc.update("DELETE FROM transactions WHERE occurred_at = ?", LocalDate.parse("2026-04-07").bookingBoundary())
+        book(LocalDate.parse("2026-04-07"), "-500", transfer = true)
+        val missingPrefix = compare(question, instant)
+        assertThat(missingPrefix.answer).contains("2026-04 has no non-transfer bookings in its prefix")
+            .doesNotContain("Projected recorded spending", "Illustrative scenarios")
+        verifyNoInteractions(usage)
+    }
+
+    @Test
+    fun `should withhold forecasts for missing stale early and transfer only observations`() {
+        val question = "Will I spend more this month than last month?"
+        val instant = "2026-06-13T12:00:00Z"
+        book(LocalDate.parse("2026-06-13"), "-500")
+        val missing = compare(question, instant)
+        assertThat(missing.dataThrough).isNull()
+        assertThat(missing.answer).contains("No observation cutoff", "Projection unavailable", "Import completeness is unknown")
+
+        book(LocalDate.parse("2026-05-31"), "-80")
+        book(LocalDate.parse("2026-06-09"), "-10")
+        val stale = compare(question, instant)
+        assertThat(stale.stale).isTrue()
+        assertThat(stale.answer).contains("2026-06-09", "more than three calendar days old",
+            "Recorded spending: €10.00", "Recorded spending: €80.00")
+            .doesNotContain("Projected recorded spending", "Illustrative scenarios")
+
+        val early = compare(question, "2026-06-07T12:00:00Z")
+        assertThat(early.periods.first().period).isEqualTo(period("2026-05-01", "2026-05-31"))
+        assertThat(early.answer).doesNotContain("Projected recorded spending")
+        book(LocalDate.parse("2026-06-06"), "-12")
+        assertThat(compare(question, "2026-06-07T12:00:00Z").answer).contains("at least seven elapsed calendar dates")
+        jdbc.update("DELETE FROM transactions WHERE occurred_at = ?", LocalDate.parse("2026-06-09").bookingBoundary())
+        jdbc.update("DELETE FROM transactions WHERE occurred_at = ?", LocalDate.parse("2026-06-06").bookingBoundary())
+        book(LocalDate.parse("2026-06-12"), "-100", transfer = true)
+        assertThat(compare(question, instant).answer).contains("no non-transfer bookings appear in the current prefix")
+            .doesNotContain("Projected recorded spending", "Illustrative scenarios")
+        verifyNoInteractions(usage)
+    }
+
+    @Test
+    fun `should withhold the projection when a historical month has no remaining dates`() {
+        book(LocalDate.parse("2026-03-28"), "-12")
+        book(LocalDate.parse("2026-02-28"), "-40")
+        val result = compare("Will I spend less this month than last month?", "2026-03-29T12:00:00Z")
+        assertThat(result.answer).contains("2026-02 has no dates remaining after day 28", "Recorded spending: €40.00")
+            .doesNotContain("Projected recorded spending", "Illustrative scenarios")
+    }
+
+    @Test
+    fun `should observe the biggest same direction category before truncation and break ties by full name`() {
+        val first = LocalDate.parse("2026-06-15")
+        val second = first.minusWeeks(1)
+        repeat(11) {
+            book(first, "-100", "Larger $it")
+            book(second, "-100", "Larger $it")
+        }
+        book(first, "-9.01", "Zebra")
+        book(first, "-9.01", " Apple ")
+        book(second, "-10.02", "Opposite")
+        book(first, "9", "Apple")
+        book(first, "-1000", "Transfer", transfer = true)
+        book(first, "-900", "Foreign", currency = "CHF")
+
+        val more = compare("What drove spending higher this week?")
+        assertThat(more.answer).contains("€8.00 more recorded spending", "Apple had €9.01 more recorded spending")
+            .doesNotContain("Zebra", "Opposite", "Transfer", "Foreign", "balance", "cash available", "trend")
+        val less = compare("Compare week of 2026-06-08 with this week")
+        assertThat(less.answer).contains("€8.00 less recorded spending", "Apple had €9.01 less recorded spending")
+        book(second, "-8", "Offset")
+        val equal = compare("What drove spending lower this week?")
+        assertThat(equal.answer).contains("Recorded spending was equal").doesNotContain("Largest category contributor")
+    }
+
+    @Test
+    fun `should answer and clarify local forecast requests with inference disabled and require owner authorization`() {
+        val provider = DefaultListableBeanFactory().getBeanProvider(FinanceQuestionModel::class.java)
+        val disabled = FinanceQuestionService(provider, data, json, 500)
+        val localMvc = standaloneSetup(FinanceQuestionController(disabled, json, "synthetic-owner")).build()
+        val forecast = """{"question":"Forecast spending for this month"}"""
+        try {
+            localMvc.perform(ask(forecast, token = "incorrect")).andExpect(status().isUnauthorized)
+            localMvc.perform(ask(forecast)).andExpect(status().isOk)
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.answer").value(containsString("Projection unavailable")))
+            for (question in listOf("Forecast spending next month", "Will I spend more this month?")) {
+                localMvc.perform(ask("""{"question":"$question"}""")).andExpect(status().isOk)
+                    .andExpect(jsonPath("$.answer").value(startsWith("Specify a current-month")))
+                    .andExpect(jsonPath("$.periods").isEmpty)
+            }
+        } finally {
+            disabled.shutdown()
+        }
+        assertThat(model.calls.get()).isZero()
+        verifyNoInteractions(usage)
     }
 
     private fun compare(question: String, instant: String = "2026-06-18T12:00:00Z"): FinanceAnswer {
