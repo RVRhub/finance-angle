@@ -315,7 +315,22 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         assertThat(result.periods[0].lastBooking).isEqualTo(LocalDate.parse("2026-06-17"))
         assertThat(result.periods).allMatch { it.topSpendingCategories == null }
         assertThat(result.dataThrough).isEqualTo(LocalDate.parse("2026-06-18"))
-        assertThat(result.answer).contains("€25.00 more recorded spending", "Import completeness is unknown.")
+        assertThat(result.answer).startsWith(
+            """
+            Spending comparison
+
+            First window: 2026-06-15 through 2026-06-17 (3 days) (EUR).
+            • Recorded spending: €90.00.
+            • Imported bookings span 2026-06-15 to 2026-06-17.
+
+            Second window: 2026-06-08 through 2026-06-10 (3 days) (EUR).
+            • Recorded spending: €65.00.
+            • Imported bookings span 2026-06-08 to 2026-06-08.
+
+            Difference
+            • €25.00 more recorded spending in the first window.
+            """.trimIndent()
+        ).endsWith("\n\nData coverage\n• Latest imported booking: 2026-06-18.\n• Import completeness is unknown.")
             .doesNotContain("private synthetic memo", "54321")
     }
 
@@ -501,10 +516,12 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         assertThat(result.periods[0].spending).isEqualByComparingTo("420")
         assertThat(result.periods[1].spending).isEqualByComparingTo("770")
         assertThat(result.answer).contains(
+            "\n\nCurrent observations: 2026-06-01 through 2026-06-12 (12 days) (EUR).\n• Recorded spending: €420.00.",
+            "\n\nProjection\n• Projected recorded spending: €720.00.\n• Illustrative scenarios: €650.00–€790.00,",
+            "\n\nLast month: 2026-05-01 through 2026-05-31 (31 days) (EUR).\n• Recorded spending: €770.00.",
+            "\n\nLimits\n• Import completeness is unknown.\n• The method assumes comparable import scope",
             "2026-06-01 through 2026-06-30 (30 days) (EUR)", "Observation cutoff: 2026-06-12",
-            "Projected recorded spending: €720.00", "Illustrative scenarios: €650.00–€790.00",
-            "Recorded spending: €770.00", "span both a decrease and an increase",
-            "Month lengths differ", "Import completeness is unknown", "assumes comparable import scope",
+            "span both a decrease and an increase", "Month lengths differ",
             "future commitments"
         ).doesNotContain("confidence", "accuracy", "private synthetic memo", "54321", "median projection is")
         verifyNoInteractions(usage)
@@ -559,7 +576,23 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         book(LocalDate.parse("2026-06-13"), "-500")
         val missing = compare(question, instant)
         assertThat(missing.dataThrough).isNull()
-        assertThat(missing.answer).contains("No observation cutoff", "Projection unavailable", "Import completeness is unknown")
+        assertThat(missing.answer).isEqualTo(
+            """
+            Forecast for 2026-06-01 through 2026-06-30 (30 days) (EUR).
+            • No observation cutoff is available.
+
+            Projection
+            • Projection unavailable because no EUR bookings have been imported through Berlin yesterday.
+
+            Last month: 2026-05-01 through 2026-05-31 (31 days) (EUR).
+            • No imported bookings in this window.
+
+            Limits
+            • Import completeness is unknown.
+            • The method assumes comparable import scope and similar spending for the remaining dates.
+            • It uses recorded debits and has no information about future commitments.
+            """.trimIndent()
+        )
 
         book(LocalDate.parse("2026-05-31"), "-80")
         book(LocalDate.parse("2026-06-09"), "-10")
@@ -607,7 +640,10 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         book(first, "-900", "Foreign", currency = "CHF")
 
         val more = compare("What drove spending higher this week?")
-        assertThat(more.answer).contains("€8.00 more recorded spending", "Apple had €9.01 more recorded spending")
+        assertThat(more.answer).contains(
+            "\n\nDifference\n• €8.00 more recorded spending in the first window.\n" +
+                "• Largest category contributor: Apple had €9.01 more recorded spending in the first window."
+        )
             .doesNotContain("Zebra", "Opposite", "Transfer", "Foreign", "balance", "cash available", "trend")
         val less = compare("Compare week of 2026-06-08 with this week")
         assertThat(less.answer).contains("€8.00 less recorded spending", "Apple had €9.01 less recorded spending")
