@@ -16,7 +16,8 @@ async function fetchBackend(url, options) {
 
 test('existing bridge displays the backend comparison and forecast from PostgreSQL', async () => {
     const observed = await askFinance('What drove spending higher this month?', env, fetchBackend);
-    assert.match(observed, /€20\.00 more recorded spending/);
+    assert.match(observed, /^Spending comparison +First window:/);
+    assert.match(observed, /Difference • €20\.00 more recorded spending/);
     assert.match(observed, /Groceries had €20\.00 more/);
     assert.match(observed, /Imported bookings span \d{4}-\d{2}-\d{2} to \d{4}-\d{2}-\d{2}/);
 
@@ -33,11 +34,13 @@ test('existing bridge displays the backend comparison and forecast from PostgreS
         assert.match(answer.dataThrough, /^\d{4}-\d{2}-\d{2}$/);
         assert.deepEqual(answer.periods.map(period => period.spending), [420, 770]);
         assert.match(answer.answer, new RegExp(`Observation cutoff: ${answer.dataThrough}`));
+        assert.match(answer.answer, /\n\nCurrent observations: [^\n]+\n• Recorded spending: €420\.00\./);
+        assert.match(answer.answer, /\n\nProjection\n• Projected recorded spending: €720\.00\./);
         return response;
     });
     assert.ok(rendered.length <= 3800);
     assert.doesNotMatch(rendered, /[\p{Cc}\p{Cf}]/u);
-    assert.match(rendered, /Recorded spending: €420\.00.*Projected recorded spending: €720\.00/);
+    assert.match(rendered, /Recorded spending: €420\.00.*Projection • Projected recorded spending: €720\.00/);
     assert.match(rendered, /Illustrative scenarios: €650\.00–€790\.00/);
     assert.match(rendered, /span both a decrease and an increase/);
     assert.match(rendered, /Import completeness is unknown/);

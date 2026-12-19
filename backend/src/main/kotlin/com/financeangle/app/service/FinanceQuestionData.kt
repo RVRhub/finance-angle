@@ -67,35 +67,48 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
         }
         val stale = latest?.isStaleOn(today)
         val answer = buildString {
+            appendLine("Spending comparison")
             if (windows.isEmpty()) {
-                append("No elapsed comparison window is available for ")
-                append("${describeWindow(comparison.first)} and ${describeWindow(comparison.second)}. ")
+                appendLine("No elapsed comparison window is available for " +
+                    "${describeWindow(comparison.first)} and ${describeWindow(comparison.second)}.")
             }
-            periods.forEach { append(describeSpending(it)).append(' ') }
+            periods.forEachIndexed { index, period ->
+                val label = when {
+                    windows.isEmpty() -> "Completed window"
+                    index == 0 -> "First window"
+                    else -> "Second window"
+                }
+                appendLine()
+                appendLine(describeSpending(period, label))
+            }
+            appendLine()
+            appendLine("Difference")
             val first = periods.getOrNull(0)?.spending
             val second = periods.getOrNull(1)?.spending
             if (first == null || second == null) {
-                append("Recorded spending difference unavailable for these windows. Import bookings or try another period. ")
+                appendLine("• Recorded spending difference unavailable for these windows. Import bookings or try another period.")
             } else {
                 val difference = first.subtract(second)
-                append(
+                appendLine(
                     when (difference.signum()) {
-                        1 -> "${euro(difference)} more recorded spending in the first window. "
-                        -1 -> "${euro(difference.abs())} less recorded spending in the first window. "
-                        else -> "Recorded spending was equal in both windows. "
+                        1 -> "• ${euro(difference)} more recorded spending in the first window."
+                        -1 -> "• ${euro(difference.abs())} less recorded spending in the first window."
+                        else -> "• Recorded spending was equal in both windows."
                     }
                 )
                 if (difference.signum() != 0) {
                     categoryContributor(periods[0].period, periods[1].period, difference.signum())?.let { category ->
                         val direction = if (difference.signum() > 0) "more" else "less"
-                        append("Largest category contributor: ${category.name} had ${euro(category.amount)} ")
-                        append("$direction recorded spending in the first window. ")
+                        appendLine("• Largest category contributor: ${category.name} had ${euro(category.amount)} " +
+                            "$direction recorded spending in the first window.")
                     }
                 }
             }
-            if (latest != null) append("Latest imported booking: $latest. ")
-            if (stale == true) append("Latest imported booking is stale. ")
-            append("Import completeness is unknown.")
+            appendLine()
+            appendLine("Data coverage")
+            if (latest != null) appendLine("• Latest imported booking: $latest.")
+            if (stale == true) appendLine("• Latest imported booking is stale.")
+            append("• Import completeness is unknown.")
         }
         return FinanceAnswer(answer, "EUR", latest, stale, periods)
     }
@@ -124,29 +137,41 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
         }
 
         val answer = buildString {
-            append("Forecast for ${describeWindow(currentMonth)} (EUR). ")
-            if (cutoff != null) append("Observation cutoff: $cutoff (latest imported EUR booking through Berlin yesterday). ")
-            else append("No observation cutoff is available. ")
-            current?.let { append(describeSpending(it.totals)).append(' ') }
+            appendLine("Forecast for ${describeWindow(currentMonth)} (EUR).")
+            if (cutoff != null) {
+                appendLine("• Observation cutoff: $cutoff (latest imported EUR booking through Berlin yesterday).")
+            } else {
+                appendLine("• No observation cutoff is available.")
+            }
+            current?.let {
+                appendLine()
+                appendLine(describeSpending(it.totals, "Current observations"))
+            }
+            appendLine()
+            appendLine("Projection")
             when (assessment) {
-                is Unavailable -> append("Projection unavailable because ${assessment.reason} ")
+                is Unavailable -> appendLine("• Projection unavailable because ${assessment.reason}")
                 is Projection -> {
-                    append("Projected recorded spending: ${euro(assessment.median)}. ")
-                    append("Illustrative scenarios: ${euro(assessment.minimum)}–${euro(assessment.maximum)}, ")
-                    append("using the smallest and largest recorded remainders from the preceding three months. ")
+                    appendLine("• Projected recorded spending: ${euro(assessment.median)}.")
+                    appendLine("• Illustrative scenarios: ${euro(assessment.minimum)}–${euro(assessment.maximum)}, " +
+                        "using the smallest and largest recorded remainders from the preceding three months.")
                     if (historicalMonths.any { it.lengthOfMonth() != month.lengthOfMonth() }) {
-                        append("Month lengths differ, so the historical remainders can cover different numbers of dates. ")
+                        appendLine("• Month lengths differ, so the historical remainders can cover different numbers of dates.")
                     }
                 }
             }
             if (prior != null) {
-                append("Last month: ${describeSpending(prior)} ")
+                appendLine()
+                appendLine(describeSpending(prior, "Last month"))
                 if (assessment is Projection && prior.spending != null) {
-                    append(describeProjectionComparison(assessment, prior.spending))
+                    appendLine("• ${describeProjectionComparison(assessment, prior.spending)}")
                 }
             }
-            append("Import completeness is unknown. The method assumes comparable import scope and similar ")
-            append("spending for the remaining dates. It uses recorded debits and has no information about future commitments.")
+            appendLine()
+            appendLine("Limits")
+            appendLine("• Import completeness is unknown.")
+            appendLine("• The method assumes comparable import scope and similar spending for the remaining dates.")
+            append("• It uses recorded debits and has no information about future commitments.")
         }
         return FinanceAnswer(answer, "EUR", cutoff, stale, listOfNotNull(current?.totals, prior))
     }
@@ -170,17 +195,17 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
 
     private fun describeProjectionComparison(projection: Projection, prior: BigDecimal): String {
         if (projection.minimum < prior && projection.maximum > prior) {
-            return "The illustrative scenarios span both a decrease and an increase from last month's recorded spending. "
+            return "The illustrative scenarios span both a decrease and an increase from last month's recorded spending."
         }
         val difference = projection.median - prior
         val comparison = when (difference.signum()) {
-            1 -> "The median projection is ${euro(difference)} above last month's recorded spending. "
-            -1 -> "The median projection is ${euro(difference.abs())} below last month's recorded spending. "
-            else -> "The median projection equals last month's recorded spending. "
+            1 -> "The median projection is ${euro(difference)} above last month's recorded spending."
+            -1 -> "The median projection is ${euro(difference.abs())} below last month's recorded spending."
+            else -> "The median projection equals last month's recorded spending."
         }
         return if ((prior.compareTo(projection.minimum) == 0 || prior.compareTo(projection.maximum) == 0) &&
             projection.minimum.compareTo(projection.maximum) != 0
-        ) comparison + "One end of the illustrative range matches last month's recorded spending. "
+        ) comparison + "\n• One end of the illustrative range matches last month's recorded spending."
         else comparison
     }
 
@@ -193,12 +218,12 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
         mapOf("end" to end.bookingBoundary())
     ) { row, _ -> row.getObject("data_through", LocalDate::class.java) }.single()
 
-    private fun describeSpending(totals: PeriodTotals): String {
-        val window = "${describeWindow(totals.period)} (EUR)."
-        val spending = totals.spending ?: return "$window No imported bookings in this window."
+    private fun describeSpending(totals: PeriodTotals, label: String): String {
+        val window = "$label: ${describeWindow(totals.period)} (EUR)."
+        val spending = totals.spending ?: return "$window\n• No imported bookings in this window."
         val observed = "Imported bookings span ${totals.firstBooking} to ${totals.lastBooking}."
         val amount = if (spending.signum() == 0) "No eligible debits recorded." else "Recorded spending: ${euro(spending)}."
-        return "$window $amount $observed"
+        return "$window\n• $amount\n• $observed"
     }
 
     private fun describeWindow(period: BookingPeriod): String {
