@@ -76,6 +76,10 @@ internal class FinanceQuestionService(
                         "with 2026-10-12..2026-10-18.",
                     "EUR", null, null, emptyList()
                 )
+                ComparisonRequest.ClarifyYears -> FinanceAnswer(
+                    "Specify the year for each named month. For example, compare October 2026 with September 2026.",
+                    "EUR", null, null, emptyList()
+                )
                 null -> {
                     val read = parseRead(checkNotNull(model).selectRead(question, today, deadline), today)
                     if (Thread.currentThread().isInterrupted || deadline - System.nanoTime() <= 0) financeQuestionTimedOut()

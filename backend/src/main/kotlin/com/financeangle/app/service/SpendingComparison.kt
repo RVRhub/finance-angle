@@ -14,6 +14,7 @@ internal val BookingPeriod.days: Long
 
 internal sealed interface ComparisonRequest {
     data object Clarify : ComparisonRequest
+    data object ClarifyYears : ComparisonRequest
 
     data class Windows(
         val first: BookingPeriod,
@@ -51,14 +52,15 @@ internal sealed interface ComparisonRequest {
         private val weekOf = Regex("week of ($isoDate)")
         private val monthOf = Regex("month of ($isoDate)")
         private val period = "(?:$relative|week of $isoDate|month of $isoDate|" +
-            "${isoRange.pattern}|${monthDays.pattern}|${namedMonth.pattern}|$isoMonth)"
+            "${isoRange.pattern}|${monthDays.pattern}|${namedMonth.pattern}|$isoMonth|$monthName)"
+        private const val trailingFilter = "(?: for (?<filter>.+))?"
         private val command = Regex(
             "compare (?:(?:my )?spending (?:(?:for|in) )?)?(?<first>$period)" +
-                " (?:to|with|and|versus|vs\\.?) (?<second>$period)"
+                " (?:to|with|and|versus|vs\\.?) (?<second>$period)$trailingFilter"
         )
         private const val spendingQuestion = "(?:did i spend (?:more|less)|how much (?:more|less) did i spend)"
         private val question = Regex(
-            "$spendingQuestion (?:in )?(?<first>$period) than (?:in )?(?<second>$period)"
+            "$spendingQuestion (?:in )?(?<first>$period) than (?:in )?(?<second>$period)$trailingFilter"
         )
         private val periodStart = "(?:(?:this|last|previous) (?:week|month|quarter|year)\\b|" +
             "(?:week|month) of\\b|(?:from )?[0-9]{4}-|$monthName [0-9])"
@@ -73,8 +75,12 @@ internal sealed interface ComparisonRequest {
             val text = input.trim().trimEnd('?', '.').lowercase(Locale.ROOT).replace(whitespace, " ")
             val match = command.matchEntire(text) ?: question.matchEntire(text)
                 ?: return Clarify.takeIf { comparisonStart.containsMatchIn(text) }
-            val first = parsePeriod(checkNotNull(match.groups["first"]).value, today) ?: return Clarify
-            val second = parsePeriod(checkNotNull(match.groups["second"]).value, today) ?: return Clarify
+            if (match.groups["filter"] != null) return null
+            val firstText = checkNotNull(match.groups["first"]).value
+            val secondText = checkNotNull(match.groups["second"]).value
+            if (firstText in months || secondText in months) return ClarifyYears
+            val first = parsePeriod(firstText, today) ?: return Clarify
+            val second = parsePeriod(secondText, today) ?: return Clarify
             val earliest = YearMonth.from(today).minusMonths(119).atDay(1)
             val windows = listOf(first.window, second.window)
             if (windows.any { it.from < earliest || it.from > today || it.days !in 1..366 }) return Clarify
