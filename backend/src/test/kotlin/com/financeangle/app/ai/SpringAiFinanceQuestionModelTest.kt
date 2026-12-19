@@ -2,23 +2,31 @@ package com.financeangle.app.ai
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.financeangle.app.service.FinanceQuestionData
 import com.financeangle.app.service.FinanceQuestionError
+import com.financeangle.app.service.FinanceQuestionService
+import com.financeangle.app.service.bookingBoundary
 import com.sun.net.httpserver.HttpServer
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
+import org.springframework.beans.factory.support.DefaultListableBeanFactory
 import org.springframework.core.io.ClassPathResource
 import org.springframework.http.HttpStatus
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate
 import org.springframework.jdbc.datasource.DataSourceTransactionManager
 import org.springframework.jdbc.datasource.DriverManagerDataSource
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator
 import org.springframework.web.client.ResourceAccessException
 import java.math.BigDecimal
 import java.net.InetSocketAddress
+import java.time.Clock
 import java.time.Duration
+import java.time.Instant
 import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
@@ -210,8 +218,13 @@ class SpringAiFinanceQuestionModelTest {
         val hold = CountDownLatch(1)
         response.set(Reply(200, completion(validPlan), hold))
         try {
-            withModel(Duration.ofMillis(750)) { timed ->
-                assertStatus(HttpStatus.GATEWAY_TIMEOUT) { timed.selectRead("Show spending", today) }
+            withModel { timed ->
+                val attempt = workers.submit {
+                    assertStatus(HttpStatus.GATEWAY_TIMEOUT) { timed.selectRead("Show spending", today) }
+                }
+                // Verify a dispatched request timed out, so the resulting charge is ambiguous.
+                awaitRequest()
+                attempt.get(5, TimeUnit.SECONDS)
             }
             withModel { replacement ->
                 assertStatus(HttpStatus.SERVICE_UNAVAILABLE) { replacement.selectRead("Show spending", today) }
@@ -286,6 +299,88 @@ class SpringAiFinanceQuestionModelTest {
         jdbc.execute("DROP TABLE finance_question_inference_attempt")
         assertStatus(HttpStatus.SERVICE_UNAVAILABLE) { model.selectRead("Show spending", today) }
         assertThat(calls.get()).isZero()
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "FINANCE_ASK_TEST_POSTGRES_URL", matches = ".+")
+    fun `should keep local analytical requests independent of disabled and exhausted PostgreSQL inference`() {
+        ResourceDatabasePopulator(
+            ClassPathResource("db/migration/V1__init_schema.sql"),
+            ClassPathResource("db/migration/V2__finanzguru_import.sql")
+        ).execute(datasource)
+
+        fun book(date: String, amount: String) {
+            jdbc.update(
+                """
+                INSERT INTO transactions (amount, occurred_at, category, source_type,
+                                          finanzguru_currency, finanzguru_category)
+                VALUES (?, ?, 'OTHER', 'FINANZGURU', 'EUR', 'Groceries')
+                """.trimIndent(),
+                BigDecimal(amount), LocalDate.parse(date).bookingBoundary()
+            )
+        }
+
+        book("2026-06-12", "-420")
+        for ((month, remainder) in listOf("03" to "-230", "04" to "-300", "05" to "-370")) {
+            book("2026-$month-12", "-400")
+            book("2026-$month-13", remainder)
+        }
+
+        val data = FinanceQuestionData(NamedParameterJdbcTemplate(datasource))
+        val enabledModels = DefaultListableBeanFactory().apply { registerSingleton("syntheticModel", model) }
+        val enabled = FinanceQuestionService(enabledModels.getBeanProvider(FinanceQuestionModel::class.java), data, json, 3_000)
+        val disabled = FinanceQuestionService(
+            DefaultListableBeanFactory().getBeanProvider(FinanceQuestionModel::class.java), data, json, 3_000
+        )
+
+        fun ask(service: FinanceQuestionService, question: String, day: Int = 13) =
+            service.ask(question, System.nanoTime(), Clock.fixed(Instant.parse("2026-06-${day}T12:00:00Z"), ZoneOffset.UTC))
+
+        val forecast = "Will I spend more this month than last month?"
+        fun assertLocalResponses(service: FinanceQuestionService, existingAttempts: Int) {
+            val comparison = ask(service, "What drove spending higher this month?")
+            assertThat(comparison.answer).contains("€20.00 more recorded spending", "Groceries had €20.00 more",
+                "Imported bookings span 2026-06-12 to 2026-06-12", "Import completeness is unknown.")
+            val projected = ask(service, forecast)
+            assertThat(projected.dataThrough).isEqualTo(LocalDate.parse("2026-06-12"))
+            assertThat(projected.periods).hasSize(2)
+            assertThat(projected.periods[0].spending).isEqualByComparingTo("420.00")
+            assertThat(projected.periods[1].spending).isEqualByComparingTo("770.00")
+            assertThat(projected.answer).contains("Projected recorded spending: €720.00",
+                "Illustrative scenarios: €650.00–€790.00", "span both a decrease and an increase")
+            assertThat(ask(service, "Forecast spending next month").answer).startsWith("Specify a current-month")
+            assertThat(ask(service, forecast, day = 17).answer)
+                .contains("Projection unavailable", "more than three calendar days old")
+                .doesNotContain("Illustrative scenarios")
+            assertThat(calls.get()).isZero()
+            assertThat(attempts()).isEqualTo(existingAttempts)
+        }
+
+        try {
+            assertStatus(HttpStatus.SERVICE_UNAVAILABLE) { ask(disabled, "Show spending") }
+            assertLocalResponses(disabled, existingAttempts = 0)
+            assertLocalResponses(enabled, existingAttempts = 0)
+
+            repeat(20) { seed(utcDay(), "0.001") }
+            assertStatus(HttpStatus.TOO_MANY_REQUESTS) { ask(enabled, "Show spending") }
+            assertLocalResponses(enabled, existingAttempts = 20)
+
+            jdbc.update("DELETE FROM finance_question_inference_attempt")
+            seed(utcDay(), "5.000")
+            assertStatus(HttpStatus.TOO_MANY_REQUESTS) { ask(enabled, "Show spending") }
+            assertLocalResponses(enabled, existingAttempts = 1)
+
+            jdbc.update("DELETE FROM finance_question_inference_attempt")
+            val legacy = ask(enabled, "Show spending")
+            assertThat(legacy.periods.single().spending).isEqualByComparingTo("420.00")
+            assertThat(request.get()["messages"][1]["content"].asText())
+                .isEqualTo("Berlin calendar date: 2026-06-13\nQuestion:\nShow spending")
+            assertThat(calls.get()).isEqualTo(1)
+            assertThat(attempts()).isEqualTo(1)
+        } finally {
+            disabled.shutdown()
+            enabled.shutdown()
+        }
     }
 
     private fun SpringAiFinanceQuestionModel.selectRead(question: String, today: LocalDate) =
