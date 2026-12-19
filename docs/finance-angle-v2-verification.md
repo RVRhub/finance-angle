@@ -18,11 +18,13 @@ Evidence for [#33](https://github.com/RVRhub/finance-angle/issues/33) under [Epi
 ## Repeat the artifact rehearsal
 
 1. Build `:backend:bootJar` at each revision with JDK 21. Start the prior JAR on loopback with inference disabled, the synthetic owner token `synthetic-rehearsal-owner`, and a fresh disposable PostgreSQL schema. Wait for `/actuator/health` to report UP. Load [the rehearsal bookings](../backend/src/test/resources/finance-v2-rehearsal.sql) once after Flyway startup. The bookings use the current Berlin month. Run the artifact fixture on a Berlin date from the 8th through the 28th so every historical remainder has dates. The PostgreSQL service regression uses a fixed clock and runs on any date.
-2. Save the Flyway version and checksum rows, schema columns, bookings, inference gate and reservations, plus the legacy endpoint response bodies. Stop the prior process. Start the candidate JAR with the same environment and schema. From the repository root, run the smoke test with Node 22 and a read-only checkout of the existing Metal Man bridge.
+2. Save the Flyway version and checksum rows, schema columns, bookings, inference gate and reservations, plus the legacy endpoint response bodies. Stop the prior process. Start the candidate JAR with the same environment and schema. From the repository root, run the smoke test with Node 22 and read-only copies of both Metal Man bridge revisions. The legacy bridge at `a215a45` flattens line breaks. The bridge at `3b866d7` preserves line feeds.
 
    ```sh
    node --experimental-strip-types backend/src/test/bridge/finance-v2.test.mjs \
-     /path/to/metal-man/integration/nanoclaw-money/metal-man-money.ts 18083
+     /path/to/legacy-metal-man/integration/nanoclaw-money/metal-man-money.ts 18083 flattened
+   node --experimental-strip-types backend/src/test/bridge/finance-v2.test.mjs \
+     /path/to/multiline-metal-man/integration/nanoclaw-money/metal-man-money.ts 18083 multiline
    ```
 
 3. Compare the candidate snapshot with the prior snapshot. Stop the candidate and restart the prior JAR with the same configuration. Compare the database and legacy responses again. Repeat Metal Man's existing pinned bridge tests using the reconstruction and composition commands in its verification workflow.
