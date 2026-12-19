@@ -6,11 +6,13 @@ import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verifyNoInteractions
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.transaction.PlatformTransactionManager
 
 class FinanzguruImportServiceTest {
 
     private val jdbc = mock(JdbcTemplate::class.java)
-    private val service = FinanzguruImportService(jdbc, mock(BudgetService::class.java))
+    private val service = FinanzguruImportService(jdbc, mock(BudgetService::class.java),
+        mock(PlatformTransactionManager::class.java))
     private val header = "Buchungstag;Referenzkonto;Betrag;Waehrung;Buchungs-ID"
 
     @Test
