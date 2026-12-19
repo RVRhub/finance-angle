@@ -30,6 +30,7 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.Flow
@@ -177,6 +178,57 @@ class BudgetPostgresTest {
             assertThat(messages).singleElement().asString().contains("reached 80%", "Recorded spending: €80.00")
             assertThat(claims()).isEqualTo(1)
         }
+    }
+
+    @Test
+    fun `should deliver the warning before the limit alert from a concurrent upload`() {
+        val today = LocalDate.now(FINANCE_ZONE)
+        val warningStarted = CountDownLatch(1)
+        val releaseWarning = CountDownLatch(1)
+        val secondUploadStarted = CountDownLatch(1)
+        val limitSendStarted = CountDownLatch(1)
+        @Suppress("UNCHECKED_CAST")
+        val response = mock(HttpResponse::class.java) as HttpResponse<String>
+        `when`(response.body()).thenReturn("""{"ok":true}""")
+        `when`(response.statusCode()).thenReturn(200)
+        doAnswer { invocation ->
+            val request = invocation.getArgument<HttpRequest>(0)
+            val text = json.readTree(readBody(request))["text"].asText()
+            if (text.contains("reached 80%")) {
+                warningStarted.countDown()
+                check(releaseWarning.await(10, TimeUnit.SECONDS))
+            } else {
+                limitSendStarted.countDown()
+            }
+            messages.add(text)
+            response
+        }.`when`(client).send(any(HttpRequest::class.java), any<HttpResponse.BodyHandler<String>>())
+
+        context().use { context ->
+            context.getBean(BudgetService::class.java).answer("budget confirm week 100.00", today)
+            val imports = context.getBean(FinanzguruImportService::class.java)
+            Executors.newFixedThreadPool(2).use { pool ->
+                val warning = pool.submit { upload(imports, today, "cross-warning", "-80.00") }
+                val limit = pool.submit {
+                    check(warningStarted.await(5, TimeUnit.SECONDS))
+                    secondUploadStarted.countDown()
+                    upload(imports, today, "cross-limit", "-20.00")
+                }
+                try {
+                    assertThat(secondUploadStarted.await(5, TimeUnit.SECONDS)).isTrue()
+                    assertThat(limitSendStarted.await(1, TimeUnit.SECONDS)).isFalse()
+                } finally {
+                    releaseWarning.countDown()
+                }
+                warning.get(5, TimeUnit.SECONDS)
+                limit.get(5, TimeUnit.SECONDS)
+            }
+        }
+
+        assertThat(messages).hasSize(2)
+        assertThat(messages[0]).contains("reached 80%", "Recorded spending: €80.00")
+        assertThat(messages[1]).contains("limit reached", "Recorded spending: €100.00")
+        assertThat(claims()).isEqualTo(2)
     }
 
     private fun context() = AnnotationConfigApplicationContext().apply {

@@ -5,16 +5,23 @@ import com.financeangle.app.domain.TransactionSourceType
 import com.financeangle.app.service.BudgetService
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.stereotype.Service
-import org.springframework.transaction.annotation.Isolation
-import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.TransactionDefinition
+import org.springframework.transaction.support.TransactionTemplate
 import java.time.ZoneOffset
 
 internal data class FinanzguruImportResult(val imported: Int, val skipped: Int)
 
 @Service
-internal class FinanzguruImportService(private val jdbc: JdbcTemplate, private val budgets: BudgetService) {
+internal class FinanzguruImportService(
+    private val jdbc: JdbcTemplate,
+    private val budgets: BudgetService,
+    transactionManager: PlatformTransactionManager
+) {
+    private val transaction = TransactionTemplate(transactionManager).apply {
+        isolationLevel = TransactionDefinition.ISOLATION_READ_COMMITTED
+    }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     fun importCsv(csv: String, delimiter: String, decimalComma: Boolean): FinanzguruImportResult {
         require(delimiter == ";" || delimiter == ",") { "Delimiter must be a semicolon or comma" }
         val bookings = FinanzguruCsvParser(decimalComma, delimiter.single()).parse(csv)
@@ -37,11 +44,15 @@ internal class FinanzguruImportService(private val jdbc: JdbcTemplate, private v
             "CSV contains duplicate booking IDs for the same account"
         }
 
-        // Lock booking keys in the same order when two uploads overlap.
-        val imported = bookings.sortedWith(compareBy({ it.account }, { it.bookingId }))
-            .sumOf { saveBooking(it) }
-        budgets.evaluateAfterImport()
-        return FinanzguruImportResult(imported = imported, skipped = bookings.size - imported)
+        // Keep the import serialized until its synchronous after-commit sends finish.
+        return synchronized(this) {
+            checkNotNull(transaction.execute {
+                val imported = bookings.sortedWith(compareBy({ it.account }, { it.bookingId }))
+                    .sumOf { saveBooking(it) }
+                budgets.evaluateAfterImport()
+                FinanzguruImportResult(imported = imported, skipped = bookings.size - imported)
+            })
+        }
     }
 
     private fun saveBooking(booking: FinanzguruBooking): Int {

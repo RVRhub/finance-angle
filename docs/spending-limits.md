@@ -15,11 +15,18 @@ Weeks run Monday through Sunday and months follow the calendar in Europe/Berlin.
 
 ## Private alerts
 
-The backend can send through the existing private Telegram alert bot. Delivery is disabled by default. To enable it in an approved environment, supply its token as `FINANCE_BUDGET_TELEGRAM_TOKEN` and the verified positive private owner chat ID as `FINANCE_BUDGET_OWNER_CHAT`. These can use the existing Metal Man alert bot and owner destination after verifying that the destination belongs to the finance owner. The backend sets no parse mode and requests protected content. Use the existing private `/finance` bridge for commands. [Telegram Bot API](https://core.telegram.org/bots/api#sendmessage)
+Delivery is disabled by default. For an approved production activation, use the existing Metal Man monitoring alert bot and verify that its private recipient is the Finance Angle owner. The owner must have already started a private chat with that bot. Use the existing [Finance Angle production environment file](hetzner.md) outside the checkout with mode `0600`.
+
+| Finance Angle variable | Existing Metal Man value |
+| --- | --- |
+| `FINANCE_BUDGET_TELEGRAM_TOKEN` | `METAL_MAN_ALERT_TOKEN` from the private Metal Man monitoring configuration |
+| `FINANCE_BUDGET_OWNER_CHAT` | `METAL_MAN_ALERT_CHAT_ID`, the verified positive numeric private chat ID |
+
+The Hetzner Compose file forwards these two values only to the backend. Keep the token out of Git, logs and shell history. Use `docker compose config --quiet` when validating with the production environment file. The sender only calls Telegram's [sendMessage](https://core.telegram.org/bots/api#sendmessage) with protected content and plain text. The existing private `/finance` bridge still handles commands. Reuse requires no new bot token, polling process or infrastructure.
 
 A successful CSV upload evaluates both current periods, including uploads that contain only previously imported bookings. Missing and stale data suppress delivery. If one upload first reaches both thresholds for a period, send only the 100% alert and record both thresholds. Changing a limit preserves the threshold history for its current period. The next calendar period starts with a new history.
 
-The import commits the alert records before attempting dispatch. Failed or ambiguous sends produce a generic warning and are not retried. A restart between commit and dispatch can lose an alert. This favors avoiding repeats across uploads and restarts. An import's booking result stays committed if Telegram delivery fails. Alerts cover recorded spending at import time. There is no live bank feed, backfill of alerts for closed periods, or alert dispatch upon setting a limit.
+The single backend serializes the database and delivery work for concurrent CSV uploads. Each import commits its alert records before attempting dispatch and finishes its send attempts before the next import evaluates thresholds. A slow Telegram request can delay the next upload. Failed or ambiguous sends produce a generic warning and are not retried. A restart between commit and dispatch can lose an alert. This favors avoiding repeats across uploads and restarts. An import's booking result stays committed if Telegram delivery fails. Alerts cover recorded spending at import time. There is no live bank feed, backfill of alerts for closed periods, or alert dispatch upon setting a limit.
 
 ## Synthetic verification
 

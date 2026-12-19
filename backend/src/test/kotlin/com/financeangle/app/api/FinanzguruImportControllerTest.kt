@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verifyNoInteractions
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.mock.web.MockMultipartFile
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
@@ -15,7 +16,9 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetu
 class FinanzguruImportControllerTest {
 
     private val jdbc = mock(JdbcTemplate::class.java)
-    private val mvc = standaloneSetup(FinanzguruImportController(FinanzguruImportService(jdbc, mock(BudgetService::class.java)))).build()
+    private val service = FinanzguruImportService(jdbc, mock(BudgetService::class.java),
+        mock(PlatformTransactionManager::class.java))
+    private val mvc = standaloneSetup(FinanzguruImportController(service)).build()
 
     @Test
     fun `should explain when a file is not UTF-8`() {
