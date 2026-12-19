@@ -32,14 +32,7 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ, timeout = 5)
     fun answer(read: FinanceRead, today: LocalDate): FinanceAnswer {
-        val dataThrough = jdbc.query(
-            """
-            SELECT CAST(MAX(occurred_at) AT TIME ZONE 'UTC' AS date) AS data_through
-            FROM transactions
-            WHERE $eurBookings AND occurred_at < :tomorrow
-            """.trimIndent(),
-            mapOf("tomorrow" to today.plusDays(1).bookingBoundary())
-        ) { row, _ -> row.getObject("data_through", LocalDate::class.java) }.single()
+        val dataThrough = latestBookingBefore(today.plusDays(1))
         val periods = read.periods.map { totals(it, read.showCategories) }
         val stale = dataThrough?.isStaleOn(today)
         val coverage = when {
@@ -55,6 +48,65 @@ internal class FinanceQuestionData(private val jdbc: NamedParameterJdbcTemplate)
             periods = periods
         )
     }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ, timeout = 5)
+    fun compare(comparison: ComparisonRequest.Windows, today: LocalDate): FinanceAnswer {
+        val latest = latestBookingBefore(today.plusDays(1))
+        val cutoff = if (comparison.inProgress(today) && latest == today) latestBookingBefore(today) else latest
+        val periods = comparison.resolve(today, cutoff).map { totals(it, showCategories = false) }
+        val stale = latest?.isStaleOn(today)
+        val answer = buildString {
+            if (periods.isEmpty()) {
+                append("No elapsed comparison window with imported bookings for ")
+                append("${describeWindow(comparison.first)} and ${describeWindow(comparison.second)}. ")
+            } else {
+                append(periods.joinToString(" ", transform = ::describeSpending))
+                val first = periods[0].spending
+                val second = periods[1].spending
+                append(" ")
+                if (first == null || second == null) {
+                    append("Recorded spending difference unavailable for these windows. ")
+                } else {
+                    val difference = first.subtract(second)
+                    append(
+                        when (difference.signum()) {
+                            1 -> "${euro(difference)} more recorded spending in the first window. "
+                            -1 -> "${euro(difference.abs())} less recorded spending in the first window. "
+                            else -> "Recorded spending was equal in both windows. "
+                        }
+                    )
+                }
+            }
+            if (latest != null) append("Latest imported booking: $latest. ")
+            if (stale == true) append("Latest imported booking is stale. ")
+            append("Import completeness is unknown.")
+        }
+        return FinanceAnswer(answer, "EUR", latest, stale, periods)
+    }
+
+    private fun latestBookingBefore(end: LocalDate): LocalDate? = jdbc.query(
+        """
+        SELECT CAST(MAX(occurred_at) AT TIME ZONE 'UTC' AS date) AS data_through
+        FROM transactions
+        WHERE $eurBookings AND occurred_at < :end
+        """.trimIndent(),
+        mapOf("end" to end.bookingBoundary())
+    ) { row, _ -> row.getObject("data_through", LocalDate::class.java) }.single()
+
+    private fun describeSpending(totals: PeriodTotals): String {
+        val window = "${describeWindow(totals.period)} (EUR)."
+        val spending = totals.spending ?: return "$window No imported bookings in this window."
+        val observed = "Imported bookings span ${totals.firstBooking} to ${totals.lastBooking}."
+        val amount = if (spending.signum() == 0) "No eligible debits recorded." else "Recorded spending: ${euro(spending)}."
+        return "$window $amount $observed"
+    }
+
+    private fun describeWindow(period: BookingPeriod): String {
+        val unit = if (period.days == 1L) "day" else "days"
+        return "${period.from} through ${period.through} (${period.days} $unit)"
+    }
+
+    private fun euro(amount: BigDecimal): String = "€${amount.setScale(2).toPlainString()}"
 
     private fun describe(totals: PeriodTotals): String {
         val period = totals.period

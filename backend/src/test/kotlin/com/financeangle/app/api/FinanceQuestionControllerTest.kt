@@ -2,7 +2,9 @@ package com.financeangle.app.api
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.financeangle.app.ai.FinanceQuestionModel
+import com.financeangle.app.service.BookingPeriod
 import com.financeangle.app.service.FINANCE_ZONE
+import com.financeangle.app.service.FinanceAnswer
 import com.financeangle.app.service.FinanceQuestionData
 import com.financeangle.app.service.FinanceQuestionError
 import com.financeangle.app.service.FinanceQuestionService
@@ -23,7 +25,10 @@ import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.*
 import org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup
+import java.time.Clock
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
 import java.time.YearMonth
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -276,6 +281,166 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         mvc.perform(ask()).andExpect(status().isGatewayTimeout)
         assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue()
     }
+
+    @Test
+    fun `should compare equal elapsed Monday windows with recorded EUR spending only`() {
+        book(LocalDate.parse("2026-06-08"), "-65")
+        book(LocalDate.parse("2026-06-11"), "-123")
+        book(LocalDate.parse("2026-06-14"), "-124")
+        book(LocalDate.parse("2026-06-15"), "-40.01")
+        book(LocalDate.parse("2026-06-16"), "30", "Possible refund")
+        book(LocalDate.parse("2026-06-16"), "-800", transfer = true)
+        book(LocalDate.parse("2026-06-16"), "-700", currency = "USD")
+        book(LocalDate.parse("2026-06-16"), "-600", source = "MANUAL")
+        book(LocalDate.parse("2026-06-17"), "-49.99", transfer = null)
+        book(LocalDate.parse("2026-06-18"), "-500")
+        book(LocalDate.parse("2026-06-19"), "-400")
+
+        val result = compare("Did I spend more this week than last week?")
+        assertThat(result.currency).isEqualTo("EUR")
+        assertThat(result.periods.map { it.period }).containsExactly(
+            period("2026-06-15", "2026-06-17"), period("2026-06-08", "2026-06-10")
+        )
+        assertThat(result.periods[0].spending).isEqualByComparingTo("90")
+        assertThat(result.periods[1].spending).isEqualByComparingTo("65")
+        assertThat(result.periods[0].firstBooking).isEqualTo(LocalDate.parse("2026-06-15"))
+        assertThat(result.periods[0].lastBooking).isEqualTo(LocalDate.parse("2026-06-17"))
+        assertThat(result.periods).allMatch { it.topSpendingCategories == null }
+        assertThat(result.dataThrough).isEqualTo(LocalDate.parse("2026-06-18"))
+        assertThat(result.answer).contains("€25.00 more recorded spending", "Import completeness is unknown.")
+            .doesNotContain("private synthetic memo", "54321")
+    }
+
+    @Test
+    fun `should resolve Monday after Berlin DST even when UTC is still Sunday`() {
+        book(LocalDate.parse("2026-03-29"), "-32")
+        book(LocalDate.parse("2026-03-22"), "-20")
+
+        val result = compare("Compare last week with week of 2026-03-16", "2026-03-29T22:15:00Z")
+        assertThat(result.periods.map { it.period }).containsExactly(
+            period("2026-03-23", "2026-03-29"), period("2026-03-16", "2026-03-22")
+        )
+        assertThat(result.periods[0].spending).isEqualByComparingTo("32")
+        assertThat(result.periods[1].spending).isEqualByComparingTo("20")
+
+        val monday = compare("Compare this week with last week", "2026-03-29T22:15:00Z")
+        assertThat(monday.periods).isEmpty()
+        assertThat(monday.answer).contains("2026-03-30 through 2026-04-05", "No elapsed comparison window")
+    }
+
+    @Test
+    fun `should compare whole historical calendar months across Berlin midnight`() {
+        book(LocalDate.parse("2026-02-28"), "-80")
+        book(LocalDate.parse("2026-03-31"), "-90")
+
+        val result = compare("Compare last month to February 2026", "2026-03-31T22:15:00Z")
+        assertThat(result.periods.map { it.period }).containsExactly(
+            period("2026-03-01", "2026-03-31"), period("2026-02-01", "2026-02-28")
+        )
+        assertThat(result.periods[0].spending).isEqualByComparingTo("90")
+        assertThat(result.periods[1].spending).isEqualByComparingTo("80")
+        assertThat(result.answer).contains("(31 days)", "(28 days)")
+    }
+
+    @Test
+    fun `should cap in progress comparisons by the last booking and the shorter month and report staleness`() {
+        book(LocalDate.parse("2026-03-25"), "-30")
+        book(LocalDate.parse("2026-03-28"), "-999")
+        book(LocalDate.parse("2026-02-25"), "-50")
+        book(LocalDate.parse("2026-02-26"), "-111")
+        val partial = compare("Compare this month to last month", "2026-03-26T14:00:00Z")
+        assertThat(partial.periods.map { it.period }).containsExactly(
+            period("2026-03-01", "2026-03-25"), period("2026-02-01", "2026-02-25")
+        )
+        assertThat(partial.answer).contains("€20.00 less recorded spending")
+
+        val short = compare("Compare this month to last month", "2026-03-31T14:00:00Z")
+        assertThat(short.periods.map { it.period }).containsExactly(
+            period("2026-03-01", "2026-03-28"), period("2026-02-01", "2026-02-28")
+        )
+
+        val older = compare("Compare March 2026 with February 2026")
+        assertThat(older.stale).isTrue()
+        assertThat(older.answer).contains("Latest imported booking is stale", "Import completeness is unknown.")
+    }
+
+    @Test
+    fun `should align unequal custom windows and accept inclusive ISO and named date ranges`() {
+        book(LocalDate.parse("2026-10-05"), "-1.50")
+        book(LocalDate.parse("2026-10-11"), "-2.50")
+        book(LocalDate.parse("2026-10-12"), "4")
+        book(LocalDate.parse("2026-10-18"), "-4")
+        book(LocalDate.parse("2026-10-19"), "-50")
+
+        val iso = compare(
+            "Compare spending from 2026-10-05 to 2026-10-11 with 2026-10-12..2026-10-20",
+            "2026-10-22T14:00:00Z"
+        )
+        assertThat(iso.periods.map { it.period }).containsExactly(
+            period("2026-10-05", "2026-10-11"), period("2026-10-12", "2026-10-18")
+        )
+        assertThat(iso.periods[1].spending).isEqualByComparingTo("4")
+        assertThat(iso.answer).contains("Recorded spending was equal")
+        val named = compare("Compare Oct 5–11, 2026 with Oct 12–18, 2026", "2026-10-22T14:00:00Z")
+        assertThat(named).isEqualTo(iso)
+    }
+
+    @Test
+    fun `should distinguish an observed zero from an empty window and withhold the delta`() {
+        book(LocalDate.parse("2026-06-10"), "12.50")
+        book(LocalDate.parse("2026-06-17"), "-500", currency = "CHF")
+        val result = compare("Compare week of 2026-06-08 with week of 2026-06-01")
+        assertThat(result.periods[0].spending).isEqualByComparingTo("0")
+        assertThat(result.periods[1].spending).isNull()
+        assertThat(result.answer).contains(
+            "No eligible debits recorded.", "No imported bookings in this window.",
+            "Recorded spending difference unavailable", "Import completeness is unknown."
+        ).doesNotContain("more recorded spending", "less recorded spending", "spending was equal")
+    }
+
+    @Test
+    fun `should clarify malformed missing future oversized and too old periods without a model`() {
+        listOf(
+            "Compare this week",
+            "Compare this quarter to last quarter",
+            "Compare 2026-06-08..2026-06-01 with 2026-06-09..2026-06-11",
+            "Compare 2026-06-19..2026-06-22 with 2026-06-08..2026-06-11",
+            "Compare 2026-02-29..2026-03-01 with 2026-06-01..2026-06-02",
+            "Compare 2024-01-01..2025-01-01 with 2026-06-08..2026-06-11",
+            "Compare 2016-06 to 2026-05"
+        ).forEach { question ->
+            val result = compare(question)
+            assertThat(result.periods).describedAs(question).isEmpty()
+            assertThat(result.answer).describedAs(question).startsWith("Specify two")
+        }
+
+        val valid = compare("Compare 2024-01-01..2024-12-31 with 2016-07-01..2017-07-01")
+        assertThat(valid.periods.map { it.period }).containsExactly(
+            period("2024-01-01", "2024-12-31"), period("2016-07-01", "2017-07-01")
+        )
+        assertThat(valid.answer).contains("(366 days)")
+    }
+
+    @Test
+    fun `should leave category questions outside the local grammar on the V1 model path`() {
+        val question = "Compare spending on groceries this month to last month"
+        model.reply = { input, _ ->
+            check(input == question)
+            """{"tool":"COMPARE_PERIODS"}"""
+        }
+
+        val result = service.ask(question, System.nanoTime())
+        assertThat(result.periods).hasSize(2)
+        assertThat(model.calls.get()).isEqualTo(1)
+    }
+
+    private fun compare(question: String, instant: String = "2026-06-18T12:00:00Z"): FinanceAnswer {
+        val result = service.ask(question, System.nanoTime(), Clock.fixed(Instant.parse(instant), ZoneOffset.UTC))
+        assertThat(model.calls.get()).isZero()
+        return result
+    }
+
+    private fun period(from: String, through: String) = BookingPeriod(LocalDate.parse(from), LocalDate.parse(through))
 
     private fun ask(body: String = """{"question":"Show spending"}""", token: String? = "synthetic-owner") =
         post("/api/finance/ask").contentType(APPLICATION_JSON).content(body).apply {
