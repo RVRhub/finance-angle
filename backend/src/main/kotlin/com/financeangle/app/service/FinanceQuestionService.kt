@@ -54,8 +54,9 @@ internal class FinanceQuestionService(
     fun ask(question: String, startedAt: Long, clock: Clock = Clock.systemUTC()): FinanceAnswer {
         val deadline = startedAt + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceIn(1, 30_000))
         val today = LocalDate.now(clock.withZone(FINANCE_ZONE))
-        val comparison = ComparisonRequest.parse(question, today)
-        val model = if (comparison == null) {
+        val forecast = ForecastRequest.parse(question)
+        val comparison = if (forecast == null) ComparisonRequest.parse(question, today) else null
+        val model = if (forecast == null && comparison == null) {
             models.getIfAvailable()
                 ?: throw FinanceQuestionError(HttpStatus.SERVICE_UNAVAILABLE, "Financial question model is disabled.")
         } else {
@@ -68,19 +69,24 @@ internal class FinanceQuestionService(
         val finished = CountDownLatch(1)
         val task = FutureTask(Callable {
             if (deadline - System.nanoTime() <= 0) financeQuestionTimedOut()
-            when (comparison) {
-                is ComparisonRequest.Windows -> data.compare(comparison, today)
-                ComparisonRequest.Clarify -> FinanceAnswer(
+            when {
+                forecast == ForecastRequest.CLARIFY -> FinanceAnswer(
+                    "Specify a current-month spending forecast. For example, will I spend more this month than last month?",
+                    "EUR", null, null, emptyList()
+                )
+                forecast != null -> data.forecast(today, compareLastMonth = forecast == ForecastRequest.COMPARE_LAST_MONTH)
+                comparison is ComparisonRequest.Windows -> data.compare(comparison, today)
+                comparison == ComparisonRequest.Clarify -> FinanceAnswer(
                     "Specify two weekly, monthly or dated spending windows. " +
                         "For example, compare this week with last week, or compare 2026-10-05..2026-10-11 " +
                         "with 2026-10-12..2026-10-18.",
                     "EUR", null, null, emptyList()
                 )
-                ComparisonRequest.ClarifyYears -> FinanceAnswer(
+                comparison == ComparisonRequest.ClarifyYears -> FinanceAnswer(
                     "Specify the year for each named month. For example, compare October 2026 with September 2026.",
                     "EUR", null, null, emptyList()
                 )
-                null -> {
+                else -> {
                     val read = parseRead(checkNotNull(model).selectRead(question, today, deadline), today)
                     if (Thread.currentThread().isInterrupted || deadline - System.nanoTime() <= 0) financeQuestionTimedOut()
                     data.answer(read, today)
@@ -111,7 +117,11 @@ internal class FinanceQuestionService(
             return task.get()
         } catch (error: ExecutionException) {
             (error.cause as? FinanceQuestionError)?.let { throw it }
-            val message = if (comparison == null) "Financial question model failed." else "Financial comparison failed."
+            val message = when {
+                forecast != null -> "Financial forecast failed."
+                comparison != null -> "Financial comparison failed."
+                else -> "Financial question model failed."
+            }
             throw FinanceQuestionError(HttpStatus.BAD_GATEWAY, message)
         } catch (_: InterruptedException) {
             task.cancel(true)
