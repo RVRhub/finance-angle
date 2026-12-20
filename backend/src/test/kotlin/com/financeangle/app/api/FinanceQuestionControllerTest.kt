@@ -209,7 +209,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         mvc.perform(ask(token = "incorrect")).andExpect(status().isUnauthorized)
         mvc.perform(ask().header("Authorization", "Bearer synthetic-owner")).andExpect(status().isUnauthorized)
 
-        standaloneSetup(FinanceQuestionController(service, budgets, json, "")).build()
+        standaloneSetup(FinanceQuestionController(service, budgets, json, OwnerAuthentication(""))).build()
             .perform(ask()).andExpect(status().isUnauthorized)
         assertThat(model.calls.get()).isZero()
     }
@@ -275,7 +275,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         val provider = DefaultListableBeanFactory().apply { registerSingleton("synthetic", model) }
             .getBeanProvider(FinanceQuestionModel::class.java)
         val boundedService = FinanceQuestionService(provider, data, json, 1_000)
-        val boundedMvc = standaloneSetup(FinanceQuestionController(boundedService, budgets, json, "synthetic-owner")).build()
+        val boundedMvc = standaloneSetup(FinanceQuestionController(boundedService, budgets, json, OwnerAuthentication("synthetic-owner"))).build()
         model.reply = { _, _ ->
             entered.countDown()
             try {
@@ -306,7 +306,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
         val absentModel = DefaultListableBeanFactory().getBeanProvider(FinanceQuestionModel::class.java)
         val disabled = FinanceQuestionService(absentModel, data, json, 500)
         try {
-            standaloneSetup(FinanceQuestionController(disabled, budgets, json, "synthetic-owner")).build()
+            standaloneSetup(FinanceQuestionController(disabled, budgets, json, OwnerAuthentication("synthetic-owner"))).build()
                 .perform(ask()).andExpect(status().isServiceUnavailable)
         } finally {
             disabled.shutdown()
@@ -695,7 +695,7 @@ class FinanceQuestionControllerTest @Autowired internal constructor(
     fun `should answer and clarify local forecast requests with inference disabled and require owner authorization`() {
         val provider = DefaultListableBeanFactory().getBeanProvider(FinanceQuestionModel::class.java)
         val disabled = FinanceQuestionService(provider, data, json, 500)
-        val localMvc = standaloneSetup(FinanceQuestionController(disabled, budgets, json, "synthetic-owner")).build()
+        val localMvc = standaloneSetup(FinanceQuestionController(disabled, budgets, json, OwnerAuthentication("synthetic-owner"))).build()
         val forecast = """{"question":"Forecast spending for this month"}"""
         try {
             localMvc.perform(ask(forecast, token = "incorrect")).andExpect(status().isUnauthorized)

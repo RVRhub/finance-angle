@@ -48,6 +48,18 @@ rehearsal down
 
 Use a dedicated environment file and the default `finance-angle` Compose project name for production after rollout approval. Metal Man connectivity will be verified from its runtime when the bot integration is wired.
 
+## Import a Finanzguru CSV
+
+Upload from the existing trusted loopback connection with the same `FINANCE_ASK_OWNER_TOKEN` used for `/finance`. Load the existing value from private configuration without printing it or putting it in shell history. Keep shell tracing off. Pass the Authorization header via standard input so the token stays out of curl's command-line arguments.
+
+```sh
+printf 'Authorization: Bearer %s\n' "${FINANCE_ASK_OWNER_TOKEN:?Load the existing owner token privately}" |
+  curl -fsS --header @- --form 'file=@export.csv' \
+    http://127.0.0.1:18080/api/imports/finanzguru
+```
+
+The upload requires the owner token even when budget alerts and inference are disabled. The endpoint returns HTTP 401 when authentication fails or no owner token is configured.
+
 ## Finance question planner
 
 The production Compose file forwards these variables to the backend.
@@ -55,7 +67,7 @@ The production Compose file forwards these variables to the backend.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `FINANCE_ASK_MODEL_ENABLED` | `false` | Enables inference only after separate owner approval |
-| `FINANCE_ASK_OWNER_TOKEN` | Empty | Authenticates the owner service to `POST /api/finance/ask` |
+| `FINANCE_ASK_OWNER_TOKEN` | Empty | Authenticates `POST /api/finance/ask` and `POST /api/imports/finanzguru` |
 | `FINANCE_ASK_OPENAI_API_KEY` | Empty | Authenticates the backend to the dedicated OpenAI API project |
 
 Keep the production environment file outside the checkout and Docker build context, readable only by the deployment account (mode `0600`). Provision the owner token and API key through that file after approval. Keep inference disabled until the owner approves activation. When validating the production environment file, pass it with `--env-file` and use `config --quiet` to suppress rendered credentials.

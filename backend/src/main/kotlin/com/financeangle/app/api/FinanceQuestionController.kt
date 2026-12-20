@@ -8,7 +8,6 @@ import com.financeangle.app.service.FinanceAnswer
 import com.financeangle.app.service.FinanceQuestionError
 import com.financeangle.app.service.FinanceQuestionService
 import jakarta.servlet.http.HttpServletRequest
-import org.springframework.beans.factory.annotation.Value
 import org.springframework.http.CacheControl
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
@@ -17,16 +16,14 @@ import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.ExceptionHandler
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RestController
-import java.security.MessageDigest
 
 @RestController
 internal class FinanceQuestionController(
     private val service: FinanceQuestionService,
     private val budgets: BudgetService,
     json: ObjectMapper,
-    @Value("\${finance-angle.finance-ask.owner-token:}") ownerToken: String
+    private val ownerAuthentication: OwnerAuthentication
 ) {
-    private val ownerDigest = ownerToken.takeIf { it.isNotBlank() }?.let(::digest)
     private val reader = json.reader()
         .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
         .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
@@ -34,9 +31,7 @@ internal class FinanceQuestionController(
     @PostMapping("/api/finance/ask", consumes = [MediaType.APPLICATION_JSON_VALUE])
     fun ask(request: HttpServletRequest): ResponseEntity<FinanceAnswer> {
         val startedAt = System.nanoTime()
-        val header = request.getHeaders(HttpHeaders.AUTHORIZATION).toList().singleOrNull()
-        val token = header?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }?.substring(7)
-        if (ownerDigest == null || token == null || !MessageDigest.isEqual(ownerDigest, digest(token))) {
+        if (!ownerAuthentication.accepts(request)) {
             throw FinanceQuestionError(HttpStatus.UNAUTHORIZED, "Owner service authentication required.")
         }
 
@@ -65,6 +60,4 @@ internal class FinanceQuestionController(
 
     private fun invalidQuestion(): Nothing =
         throw FinanceQuestionError(HttpStatus.BAD_REQUEST, "Provide one nonblank question of at most 1000 characters.")
-
-    private fun digest(token: String): ByteArray = MessageDigest.getInstance("SHA-256").digest(token.toByteArray())
 }
